@@ -30,12 +30,32 @@ class GraceFOOffredDataProduct(TimeSeriesDataProduct):
         return f"""
             obt_type VARCHAR(4),
             source_file_name VARCHAR(100),
-            
+
             pcf_name VARCHAR(15),
             unit VARCHAR(15),
             value_int bigint ,
             value_float float,
             value_str VARCHAR(100),
-        
-            timestamp timestamptz not null 
+
+            timestamp timestamptz not null
+        """
+
+    @classmethod
+    def get_index_sql(cls, table_name: str) -> str:
+        return f"""
+            CREATE INDEX {table_name}_pcf_name_timestamp_idx ON {table_name} (pcf_name, "{cls.TIMESTAMP_COLUMN_NAME}" DESC);
+            CREATE INDEX {table_name}_source_file_name_idx   ON {table_name} (source_file_name);
+            CREATE INDEX {table_name}_timestamp_idx          ON {table_name} ("{cls.TIMESTAMP_COLUMN_NAME}" DESC);
+        """
+
+    @classmethod
+    def get_post_hypertable_sql(cls, table_name: str) -> str:
+        return f"""
+            ALTER TABLE public.{table_name} SET (
+                timescaledb.enable_columnstore = true,
+                timescaledb.segmentby    = 'pcf_name, source_file_name',
+                timescaledb.orderby      = '"{cls.TIMESTAMP_COLUMN_NAME}" DESC',
+                timescaledb.sparse_index = ''
+            );
+            SELECT add_columnstore_policy('public.{table_name}', after => INTERVAL '7 days');
         """
