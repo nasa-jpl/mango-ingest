@@ -16,8 +16,7 @@ if [[ -n "${DATA_ROOT:-}" && -n "${STAGED_DATA_ROOT_SUBPATH:-}" ]]; then
   ln -sfn "${DATA_ROOT}/${STAGED_DATA_ROOT_SUBPATH}" /staging
 fi
 
-# exec (not just run) so conda run's process replaces this shell as PID 1's
-# child — ensures SIGTERM/SIGINT from `docker stop` / `compose down` reach
-# the actual application process directly, rather than timing out and
-# escalating to SIGKILL against this wrapper script.
-exec conda run --no-capture-output -n masschange "$@"
+# The masschange conda env is first on PATH (set in the Dockerfile), so no `conda run` wrapper is needed.
+# exec (not just run) so the application process replaces this shell — ensures SIGTERM/SIGINT from
+# `docker stop` / `compose down` reach the application directly rather than escalating to SIGKILL.
+exec "$@"

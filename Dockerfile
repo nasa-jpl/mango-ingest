@@ -27,8 +27,11 @@ RUN mkdir $HOME \
 
 # Install conda
 USER root
-RUN wget "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh" -O /tmp/Miniconda3-latest-Linux-x86_64.sh \
-    && bash /tmp/Miniconda3-latest-Linux-x86_64.sh -b -p $HOME/miniconda
+# Pinned to avoid silently picking up conda behaviour changes on rebuild. Bump deliberately.
+ARG MINIFORGE_VERSION=26.3.2-3
+RUN wget "https://github.com/conda-forge/miniforge/releases/download/${MINIFORGE_VERSION}/Miniforge3-$(uname)-$(uname -m).sh" -O /tmp/Miniforge3.sh \
+    && bash /tmp/Miniforge3.sh -b -p $HOME/miniconda \
+    && rm /tmp/Miniforge3.sh
 ENV PATH=$PATH:$HOME/miniconda/condabin
 
 # Set up non-src-dependent conda environment
@@ -39,6 +42,11 @@ RUN chmod a+r /tmp/preliminary-environment.yml
 USER root
 RUN ["/bin/bash", "--login", "-c", "$HOME/miniconda/condabin/conda env create -f /tmp/preliminary-environment.yml"]
 RUN ["/bin/bash", "--login", "-c", "$HOME/miniconda/condabin/conda init"]
+
+# Put the masschange env first on PATH explicitly. The UBI base image ships its own venv at /opt/app-root/bin, and
+# `conda run` cannot be relied upon to shadow it (observed with conda 26.x), resulting in the wrong interpreter.
+ENV CONDA_DEFAULT_ENV=masschange
+ENV PATH=$HOME/miniconda/envs/masschange/bin:$PATH
 
 # Set application env vars
 ENV MASSCHANGE_REPO_ROOT=/app/masschange
@@ -59,7 +67,7 @@ RUN chmod +x $MASSCHANGE_REPO_ROOT/*.sh
 
 # Install MassChange to existing conda environment
 USER root
-RUN ["/home/root/miniconda/condabin/conda", "run", "-n", "masschange", "/bin/bash", "--login", "-c", "pip3 install -e /app/masschange"]
+RUN /home/root/miniconda/envs/masschange/bin/python -m pip install -e /app/masschange
 
 # Overridable as runtime env-var, used for reverse-proxying
 ENV API_ROOT_PATH ""

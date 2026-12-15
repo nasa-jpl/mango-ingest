@@ -1,3 +1,4 @@
+#!/bin/bash
 mkdir -p /logs/api
 
 CIPHER_SUITE="ECDHE-ECDSA-AES256-GCM-SHA384"
