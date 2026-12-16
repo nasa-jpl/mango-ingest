@@ -6,8 +6,9 @@ import psycopg2
 from masschange.db.conn import get_db_cursor
 from masschange.dataproducts.timeseriesdataset import TimeSeriesDataset
 from masschange.dataproducts.dataset import Dataset
+from masschange.db.data.caggrefreshqueue import enqueue_refresh
 from masschange.db.data.caggs import get_extant_continuous_aggregates, delete_caggs, \
-    get_continuous_aggregate_create_statements, refresh_continuous_aggregates
+    get_continuous_aggregate_create_statements
 
 log = logging.getLogger()
 
@@ -74,14 +75,14 @@ def ensure_dataset_caggs_exist(dataset: TimeSeriesDataset) -> None:
                 get_continuous_aggregate_create_statements(dataset, agg_level) for
                 agg_level in
                 dataset.product.get_available_aggregation_levels()]
+            # Population of the new caggs is requested in the same transaction as their creation, and performed by the
+            # cagg refresher service
+            data_span = dataset.get_data_span()
             with get_db_cursor() as cur:
                 sql = '\n'.join(cagg_create_statements)
                 cur.execute(sql)
-                log.info(
-                    f'Created continous aggregates for dataset "{dataset.product.get_full_id()}", version "{str(dataset.version)}", instruments "{dataset.instrument_id}"')
-
-            try:
-                refresh_continuous_aggregates(dataset, enable_chunking=True)
-            except Exception as err:
-                log.error(
-                    f'Failed to refresh continuous aggregates for dataset {dataset.get_table_name()}: {err.__class__}: {err}')
+                if data_span is not None:
+                    enqueue_refresh(cur, dataset, data_span)
+            log.info(
+                f'Created continous aggregates for dataset "{dataset.product.get_full_id()}", version "{str(dataset.version)}", instruments "{dataset.instrument_id}"'
+                f'{"" if data_span is None else f", and requested their refresh over {data_span}"}')

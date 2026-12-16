@@ -1,0 +1,152 @@
+"""
+Queue of continuous-aggregate refresh requests.
+
+Ingest workers (and ensure) record the window of a dataset's base table which they changed, in the same transaction as
+the change itself.  The cagg refresher service consumes these requests, refreshes every aggregation level of the dataset
+over the requested windows, then deletes the requests.
+
+Each request describes a window of the base (level-0) table only.  The window to refresh at each aggregation level is
+derived from it by the refresher (see caggs.refresh_dataset_windows).
+"""
+import logging
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import List, Optional, Tuple
+
+from masschange.dataproducts.datasetfactory import DatasetFactory
+from masschange.dataproducts.datasetversion import DatasetVersion
+from masschange.dataproducts.timeseriesdataset import TimeSeriesDataset
+from masschange.dataproducts.utils import resolve_dataproduct
+from masschange.db.conn import get_db_cursor
+from masschange.db.constants.tablenames import CAGG_REFRESH_REQUESTS_TABLE_NAME
+from masschange.utils.timespan import TimeSpan
+
+log = logging.getLogger()
+
+# Backoff after a failed refresh is min(2^attempts * BACKOFF_BASE, BACKOFF_MAX)
+BACKOFF_BASE = timedelta(minutes=1)
+BACKOFF_MAX = timedelta(hours=1)
+
+# Matches rows belonging to one dataset.  version is NULL for the legacy null version, hence IS NOT DISTINCT FROM.
+_DATASET_CONDITION = """
+    product_id_str = %(product_id_str)s
+    AND version IS NOT DISTINCT FROM %(version)s
+    AND instrument_id = %(instrument_id)s
+"""
+
+
+@dataclass(frozen=True)
+class DatasetKey:
+    """Identifies a dataset in the request table, independently of DataProduct instances"""
+    product_id_str: str
+    version: Optional[str]
+    instrument_id: str
+
+    @classmethod
+    def from_dataset(cls, dataset: TimeSeriesDataset) -> 'DatasetKey':
+        return cls(product_id_str=dataset.product.get_full_id(),
+                   version=dataset.version.value,
+                   instrument_id=dataset.instrument_id)
+
+    def to_dataset(self) -> TimeSeriesDataset:
+        product = resolve_dataproduct(self.product_id_str)
+        return DatasetFactory.create(product, DatasetVersion(self.version), self.instrument_id)
+
+    def as_params(self) -> dict:
+        return {'product_id_str': self.product_id_str, 'version': self.version, 'instrument_id': self.instrument_id}
+
+    def __str__(self):
+        return f'{self.product_id_str}/{self.version}/{self.instrument_id}'
+
+
+def enqueue_refresh(cur, dataset: TimeSeriesDataset, span: TimeSpan) -> None:
+    """
+    Request a refresh of all of dataset's caggs over span (a window of the base table).
+    Uses the caller's cursor, so that the request commits or rolls back together with the caller's data change.
+    """
+    sql = f"""
+        INSERT INTO {CAGG_REFRESH_REQUESTS_TABLE_NAME} (product_id_str, version, instrument_id, span_begin, span_end)
+        VALUES (%(product_id_str)s, %(version)s, %(instrument_id)s, %(span_begin)s, %(span_end)s)
+    """
+    params = DatasetKey.from_dataset(dataset).as_params()
+    params.update({'span_begin': span.begin, 'span_end': span.end})
+    cur.execute(sql, params)
+    log.debug(f'enqueued cagg refresh request for {dataset.get_table_name()} over {span}')
+
+
+def list_pending_datasets() -> List[DatasetKey]:
+    """
+    Return the datasets having pending refresh requests, oldest request first, excluding any dataset which is backing
+    off after a failed refresh.
+    """
+    sql = f"""
+        SELECT product_id_str, version, instrument_id
+        FROM {CAGG_REFRESH_REQUESTS_TABLE_NAME}
+        GROUP BY product_id_str, version, instrument_id
+        HAVING bool_and(
+            last_attempt_at IS NULL
+            OR last_attempt_at + LEAST(
+                    power(2, attempts) * %(backoff_base)s::interval,
+                    %(backoff_max)s::interval
+               ) <= NOW()
+        )
+        ORDER BY min(requested_at), min(id)
+    """
+    with get_db_cursor() as cur:
+        cur.execute(sql, {'backoff_base': BACKOFF_BASE, 'backoff_max': BACKOFF_MAX})
+        return [DatasetKey(*row) for row in cur.fetchall()]
+
+
+def claim(key: DatasetKey) -> Tuple[Optional[int], List[TimeSpan]]:
+    """
+    Return the highest pending request id for the dataset, and the spans of all requests up to and including that id.
+    Requests are not removed: pass the returned id to complete() once every level has been refreshed, so that requests
+    survive a crash mid-cascade, and so that requests arriving meanwhile are kept for the next pass.
+    Returns (None, []) if nothing is pending.
+
+    Exclusivity between refreshers is provided by the per-dataset advisory lock held by the caller, not by row locks.
+    """
+    sql = f"""
+        SELECT id, span_begin, span_end
+        FROM {CAGG_REFRESH_REQUESTS_TABLE_NAME}
+        WHERE {_DATASET_CONDITION}
+        ORDER BY id
+    """
+    with get_db_cursor() as cur:
+        cur.execute(sql, key.as_params())
+        rows = cur.fetchall()
+
+    if len(rows) == 0:
+        return None, []
+
+    max_id = max(row[0] for row in rows)
+    spans = [TimeSpan(begin=row[1], end=row[2]) for row in rows]
+    return max_id, spans
+
+
+def complete(key: DatasetKey, max_id: int) -> int:
+    """Delete the dataset's requests with id <= max_id.  Returns the number of requests deleted."""
+    sql = f"""
+        DELETE FROM {CAGG_REFRESH_REQUESTS_TABLE_NAME}
+        WHERE {_DATASET_CONDITION}
+            AND id <= %(max_id)s
+    """
+    params = key.as_params()
+    params['max_id'] = max_id
+    with get_db_cursor() as cur:
+        cur.execute(sql, params)
+        return cur.rowcount
+
+
+def record_failure(key: DatasetKey, max_id: int, err_msg: str) -> None:
+    """Record a failed refresh attempt against the dataset's requests with id <= max_id, starting their backoff."""
+    sql = f"""
+        UPDATE {CAGG_REFRESH_REQUESTS_TABLE_NAME}
+        SET attempts = attempts + 1, last_attempt_at = NOW(), last_error = %(err_msg)s
+        WHERE {_DATASET_CONDITION}
+            AND id <= %(max_id)s
+    """
+    params = key.as_params()
+    params.update({'max_id': max_id, 'err_msg': err_msg})
+    with get_db_cursor() as cur:
+        cur.execute(sql, params)

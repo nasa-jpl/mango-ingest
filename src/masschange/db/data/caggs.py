@@ -1,14 +1,15 @@
 import logging
 import math
-from datetime import datetime, timedelta, timezone
-from typing import Collection, Set
+from typing import Collection, Iterable, List, Set
 
-from masschange.dataproducts.timeseriesdataproduct import TimeSeriesDataProduct
 from masschange.dataproducts.timeseriesdataset import TimeSeriesDataset
 from masschange.db.conn import get_db_cursor
 from masschange.utils.timespan import TimeSpan
 
 log = logging.getLogger()
+
+# Maximum estimated input rows per refresh_continuous_aggregate() call. Larger windows are split into equal pieces.
+_REFRESH_CHUNK_MAX_ROW_COUNT = 10e6
 
 
 def get_extant_continuous_aggregates(dataset: TimeSeriesDataset) -> Set[str]:
@@ -128,68 +129,71 @@ def get_offred_continuous_aggregate_create_statements(dataset: TimeSeriesDataset
         """
 
 
-def refresh_continuous_aggregates(dataset: TimeSeriesDataset, temporal_span_limit: TimeSpan = None, enable_chunking: bool = False):
-    """
-    Refresh all continuous aggregates for a given TimeSeriesDataset.
-    Optionally, split the refresh operations into chunks, for faster runtime and improved log responsiveness.
-    Unexpectedly, the refresh runtime increases superlinearly with timespan, so this is necessary when refreshing a
-    large span.
-    """
-
-    if temporal_span_limit is None:
-        accurate_data_span = dataset.get_data_span(use_cache=False)
-
-        if accurate_data_span is None:
-            log.info(f'No data exists for {dataset.get_table_name()} - aborting cagg refresh')
-            return
+def merge_spans(spans: Iterable[TimeSpan]) -> List[TimeSpan]:
+    """Merge overlapping or adjacent spans, returning the result sorted by begin"""
+    merged: List[TimeSpan] = []
+    for span in sorted(spans, key=lambda s: s.begin):
+        if merged and span.begin <= merged[-1].end:
+            merged[-1] = TimeSpan(begin=merged[-1].begin, end=max(merged[-1].end, span.end))
         else:
-            temporal_span_limit = accurate_data_span
+            merged.append(span)
+    return merged
 
-    # TODO: consider optimising this to use metadata cache, as using min/max(timestamp) directly becomes expensive at
-    #  long data spans (60-120sec for 30 years, at time of testing) - this will require that the metadata is updated
-    #  *prior* to calling  refresh_continuous_aggregates() in all relevant contexts.
-    #  For safety, this really means a wrapper function that ensures ordering.
-    data_span = dataset.get_data_span()
-    refresh_span = temporal_span_limit.intersection(data_span)
 
-    if refresh_span is None:
-        log.warning(f'No intersection between temporal_span_limit {temporal_span_limit} and {dataset.get_table_name()} data_span {data_span} - no cagg refresh triggered')
+def get_level_refresh_spans(dataset: TimeSeriesDataset, aggregation_level: int, base_spans: Iterable[TimeSpan],
+                            chunk_max_row_count: float = _REFRESH_CHUNK_MAX_ROW_COUNT) -> List[TimeSpan]:
+    """
+    Given changed windows of the dataset's base table, return the windows over which to refresh the cagg at
+    aggregation_level.
+    Each window is padded by one bucket of that level at either end, because refresh_continuous_aggregate() only
+    refreshes buckets falling entirely within the window. The padded windows are merged, then any window whose estimated
+    input row count exceeds chunk_max_row_count is split into equal pieces, since refresh runtime grows superlinearly
+    with span, and smaller pieces give more responsive logs.
+    """
+    bucket_interval = dataset.product.get_cagg_bucket_interval(aggregation_level)
+    padded = [TimeSpan(begin=span.begin - bucket_interval, end=span.end + bucket_interval) for span in base_spans]
+
+    input_downsampling_ratio = dataset.product.get_available_downsampling_factors()[aggregation_level - 1]
+    input_interval = dataset.product.time_series_interval * input_downsampling_ratio
+
+    refresh_spans = []
+    for span in merge_spans(padded):
+        estimated_row_count = span.duration / input_interval
+        chunk_count = max(1, math.ceil(estimated_row_count / chunk_max_row_count))
+        chunk_duration = span.duration / chunk_count
+        for i in range(chunk_count):
+            chunk_begin = span.begin + chunk_duration * i
+            chunk_end = span.end if i == chunk_count - 1 else span.begin + chunk_duration * (i + 1)
+            refresh_spans.append(TimeSpan(begin=chunk_begin, end=chunk_end))
+    return refresh_spans
+
+
+def refresh_dataset_windows(dataset: TimeSeriesDataset, base_spans: Collection[TimeSpan]) -> None:
+    """
+    Refresh every continuous aggregate of a dataset over the given (changed) windows of its base table.
+
+    Levels are refreshed in ascending order, completing each level over all windows before starting the next. Each
+    level's cagg reads the level below, so this computes every level from fully up-to-date input, once.
+
+    Callers must ensure that no other refresh of this dataset's caggs runs concurrently (the cagg refresher holds a
+    per-dataset advisory lock), as concurrent refreshes within one cagg hierarchy fail in TimescaleDB.
+    """
+    if len(base_spans) == 0:
         return
 
-    log.info(f'requesting cagg refreshes for {dataset.get_table_name()} over {temporal_span_limit}')
-
+    log.info(f'refreshing caggs for {dataset.get_table_name()} over {len(base_spans)} requested window(s)')
     for aggregation_level in dataset.product.get_available_aggregation_levels():
-        if enable_chunking:
-            chunk_max_row_count = 10e6
-
-            input_downsampling_ratio = dataset.product.get_available_downsampling_factors()[aggregation_level - 1]
-            estimated_row_count = int(refresh_span.duration / dataset.product.time_series_interval / input_downsampling_ratio)
-            chunking_required = estimated_row_count > chunk_max_row_count
-
-            if chunking_required:
-                chunk_count = math.ceil(estimated_row_count / chunk_max_row_count)
-                chunk_duration = refresh_span.duration / chunk_count
-
-                chunk_span = TimeSpan(begin=refresh_span.begin, duration=chunk_duration)
-                while chunk_span.end < refresh_span.end:
-                    _refresh_continuous_aggregate(dataset, aggregation_level, chunk_span)
-                    chunk_span = TimeSpan(chunk_span.end, duration=chunk_span.duration)
-                _refresh_continuous_aggregate(dataset, aggregation_level, chunk_span)
-
-            else:
-                _refresh_continuous_aggregate(dataset, aggregation_level, refresh_span)
-        else:
-            _refresh_continuous_aggregate(dataset, aggregation_level, refresh_span)
+        for span in get_level_refresh_spans(dataset, aggregation_level, base_spans):
+            _refresh_continuous_aggregate(dataset, aggregation_level, span)
 
 
-def _refresh_continuous_aggregate(dataset: TimeSeriesDataset, aggregation_level: int, requested_refresh_span: TimeSpan):
-    """Refresh a single cagg over a given span"""
+def _refresh_continuous_aggregate(dataset: TimeSeriesDataset, aggregation_level: int, refresh_span: TimeSpan):
+    """Refresh a single cagg over a given span. Never call refresh_continuous_aggregate() with NULL bounds."""
 
     materialized_view_name = dataset.get_table_or_view_name(aggregation_level)
-    bucket_interval = dataset.product.get_cagg_bucket_interval(aggregation_level)
-    refresh_span = TimeSpan(requested_refresh_span.begin - bucket_interval, requested_refresh_span.end + bucket_interval)
     log.debug(f'refreshing cagg {materialized_view_name} over {refresh_span}')
 
+    # refresh_continuous_aggregate() cannot run inside a transaction block, hence autocommit.
     with get_db_cursor(autocommit=True) as cur:
         sql = f"CALL refresh_continuous_aggregate('{materialized_view_name}', %(from_dt)s, %(to_dt)s);"
         cur.execute(sql, {'from_dt': refresh_span.begin, 'to_dt': refresh_span.end})

@@ -1,0 +1,186 @@
+import glob
+import os
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+from masschange.caggrefresher.main import CaggRefresher, dataset_refresh_lock
+from masschange.dataproducts.datasetfactory import DatasetFactory
+from masschange.dataproducts.datasetversion import DatasetVersion
+from masschange.dataproducts.implementations.gracefo.primary.acc1a import GraceFOAcc1ADataProduct
+from masschange.db.conn import get_db_cursor
+from masschange.db.constants.tablenames import CAGG_REFRESH_REQUESTS_TABLE_NAME
+from masschange.db.data import caggrefreshqueue
+from masschange.db.data.caggrefreshqueue import DatasetKey, enqueue_refresh, claim, complete, record_failure, \
+    list_pending_datasets
+from masschange.db.data.caggs import merge_spans, get_level_refresh_spans, delete_caggs, \
+    get_extant_continuous_aggregates
+from masschange.ingest.executor import ingest
+from masschange.ingest.executor.ingest import ingest_file_to_db
+from masschange.utils.timespan import TimeSpan
+from tests.ingest.base import IngestTestCaseBase
+
+T0 = datetime(2023, 6, 1, tzinfo=timezone.utc)
+
+
+def _span(begin_hours: float, end_hours: float) -> TimeSpan:
+    return TimeSpan(begin=T0 + timedelta(hours=begin_hours), end=T0 + timedelta(hours=end_hours))
+
+
+def _pending_rows():
+    with get_db_cursor() as cur:
+        cur.execute(f'SELECT id, span_begin, span_end, attempts, last_error FROM {CAGG_REFRESH_REQUESTS_TABLE_NAME} ORDER BY id')
+        return cur.fetchall()
+
+
+class SpanLogicTestCase(unittest.TestCase):
+    """Pure logic: no database access"""
+    dataset = DatasetFactory.create(GraceFOAcc1ADataProduct(), DatasetVersion('04'), 'C')
+
+    def test_merge_spans_merges_overlapping_and_adjacent(self):
+        merged = merge_spans([_span(5, 6), _span(0, 1), _span(1, 2), _span(1.5, 3)])
+        self.assertEqual([_span(0, 3), _span(5, 6)], merged)
+
+    def test_merge_spans_empty(self):
+        self.assertEqual([], merge_spans([]))
+
+    def test_level_spans_are_padded_by_level_bucket(self):
+        product = self.dataset.product
+        for level in product.get_available_aggregation_levels():
+            bucket = product.get_cagg_bucket_interval(level)
+            spans = get_level_refresh_spans(self.dataset, level, [_span(0, 1)], chunk_max_row_count=float('inf'))
+            self.assertEqual([TimeSpan(begin=T0 - bucket, end=T0 + timedelta(hours=1) + bucket)], spans)
+
+    def test_level_spans_are_split_contiguously_when_large(self):
+        level = 1
+        spans = get_level_refresh_spans(self.dataset, level, [_span(0, 10)], chunk_max_row_count=1000)
+        self.assertGreater(len(spans), 1)
+        bucket = self.dataset.product.get_cagg_bucket_interval(level)
+        self.assertEqual(T0 - bucket, spans[0].begin)
+        self.assertEqual(T0 + timedelta(hours=10) + bucket, spans[-1].end)
+        for earlier, later in zip(spans, spans[1:]):
+            self.assertEqual(earlier.end, later.begin)
+
+
+class RefreshQueueTestCase(IngestTestCaseBase):
+    product = GraceFOAcc1ADataProduct()
+    version = DatasetVersion('04')
+    instrument_id = 'C'
+    input_dir = './tests/input_data/ingest/test_ingest/'
+
+    def setUp(self):
+        super().setUp()
+        self.dataset = DatasetFactory.create(self.product, self.version, self.instrument_id)
+        self.key = DatasetKey.from_dataset(self.dataset)
+        # TRUNCATE does not empty cagg materializations, so drop the caggs: the first ingest recreates them empty
+        delete_caggs(get_extant_continuous_aggregates(self.dataset))
+        self.input_filepaths = sorted(f for f in glob.glob(os.path.join(self.input_dir, '*', '*')) if os.path.isfile(f))
+
+    def _ingest_all(self):
+        for fp in self.input_filepaths:
+            ingest_file_to_db(self.product, fp)
+
+    def _cagg_row_counts(self):
+        counts = {}
+        with get_db_cursor() as cur:
+            for level in self.product.get_available_aggregation_levels():
+                cur.execute(f'SELECT count(*) FROM {self.dataset.get_table_or_view_name(level)}')
+                counts[level] = cur.fetchone()[0]
+        return counts
+
+    def test_ingest_enqueues_one_request_per_file(self):
+        self._ingest_all()
+        rows = _pending_rows()
+        self.assertEqual(len(self.input_filepaths), len(rows))
+        for _, span_begin, span_end, attempts, _ in rows:
+            self.assertLessEqual(span_begin, span_end)
+            self.assertEqual(0, attempts)
+
+    def test_failed_load_rolls_back_delete_and_request(self):
+        self._ingest_all()
+        count_before = len(self.dataset.select(datetime(2000, 1, 1, tzinfo=timezone.utc),
+                                               datetime(2999, 1, 1, tzinfo=timezone.utc),
+                                               aggregation_level=0, limit_data_span=False))
+        requests_before = len(_pending_rows())
+
+        with mock.patch.object(ingest, 'ingest_df', side_effect=RuntimeError('forced COPY failure')):
+            with self.assertRaises(RuntimeError):
+                ingest_file_to_db(self.product, self.input_filepaths[0])
+
+        count_after = len(self.dataset.select(datetime(2000, 1, 1, tzinfo=timezone.utc),
+                                              datetime(2999, 1, 1, tzinfo=timezone.utc),
+                                              aggregation_level=0, limit_data_span=False))
+        self.assertEqual(count_before, count_after)
+        self.assertEqual(requests_before, len(_pending_rows()))
+
+    def test_refresher_populates_every_level_completely_and_drains_queue(self):
+        self._ingest_all()
+        CaggRefresher(poll_sleep_delay=timedelta(0)).run(loop_forever=False)
+
+        self.assertEqual([], _pending_rows())
+        counts = self._cagg_row_counts()
+        for level, count in counts.items():
+            self.assertGreater(count, 0, f'level {level} cagg is empty')
+
+        # an unbounded refresh must find nothing left to materialise (test database only - never do this in production)
+        with get_db_cursor(autocommit=True) as cur:
+            for level in self.product.get_available_aggregation_levels():
+                cur.execute(f"CALL refresh_continuous_aggregate('{self.dataset.get_table_or_view_name(level)}', NULL, NULL);")
+        self.assertEqual(counts, self._cagg_row_counts())
+
+    def test_complete_keeps_requests_arriving_after_claim(self):
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(0, 1))
+        max_id, spans = claim(self.key)
+        self.assertEqual([_span(0, 1)], spans)
+
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(2, 3))
+        self.assertEqual(1, complete(self.key, max_id))
+
+        remaining = _pending_rows()
+        self.assertEqual(1, len(remaining))
+        self.assertEqual(_span(2, 3), TimeSpan(begin=remaining[0][1], end=remaining[0][2]))
+
+    def test_failure_keeps_requests_and_backs_off(self):
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(0, 1))
+        self.assertEqual([self.key], list_pending_datasets())
+
+        with mock.patch('masschange.caggrefresher.main.refresh_dataset_windows', side_effect=RuntimeError('boom')):
+            CaggRefresher(poll_sleep_delay=timedelta(0)).process_pending()
+
+        rows = _pending_rows()
+        self.assertEqual(1, len(rows))
+        self.assertEqual(1, rows[0][3])
+        self.assertIn('boom', rows[0][4])
+        self.assertEqual([], list_pending_datasets())  # in backoff
+
+        with mock.patch.object(caggrefreshqueue, 'BACKOFF_BASE', timedelta(0)):
+            self.assertEqual([self.key], list_pending_datasets())
+
+    def test_record_failure_only_marks_claimed_requests(self):
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(0, 1))
+        max_id, _ = claim(self.key)
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(2, 3))
+        record_failure(self.key, max_id, 'err')
+        self.assertEqual([1, 0], [row[3] for row in _pending_rows()])
+
+    def test_dataset_held_by_another_refresher_is_skipped(self):
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(0, 1))
+
+        with dataset_refresh_lock(self.dataset.get_table_name()) as acquired:
+            self.assertTrue(acquired)
+            processed = CaggRefresher(poll_sleep_delay=timedelta(0)).process_dataset(self.key)
+            self.assertFalse(processed)
+            self.assertEqual(1, len(_pending_rows()))
+
+    def test_excluded_products_are_not_refreshed(self):
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(0, 1))
+        refresher = CaggRefresher(poll_sleep_delay=timedelta(0), excluded_product_ids=[self.product.get_full_id()])
+        self.assertEqual(0, refresher.process_pending())
+        self.assertEqual(1, len(_pending_rows()))

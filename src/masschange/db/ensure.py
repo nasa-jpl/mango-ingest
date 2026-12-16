@@ -8,7 +8,8 @@ from masschange.dataproducts.datasetfactory import DatasetFactory
 from masschange.dataproducts.utils import get_dataproducts
 from masschange.db.conn import get_db_connection, get_db_cursor
 from masschange.db.data.ensure import ensure_dataset_table_exists, ensure_dataset_caggs_exist
-from masschange.db.ingestmanagement.ensure import ensure_ingest_manager_tables_exist
+from masschange.db.ingestmanagement.ensure import ensure_ingest_manager_tables_exist, \
+    ensure_cagg_refresh_request_table_exists
 from masschange.db.metadata.ensure import ensure_metadata_tables_exist
 
 from masschange.db.metadata.update import update_metadata
@@ -84,6 +85,7 @@ def ensure_all_db_state(database_name: str, is_database_init: bool = False):
     ensure_prototype_json_store()
 
     ensure_ingest_manager_tables_exist()
+    ensure_cagg_refresh_request_table_exists()
 
     if not is_database_init:
         for product in get_dataproducts():

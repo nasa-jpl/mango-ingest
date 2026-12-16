@@ -5,6 +5,7 @@ import shutil
 import tarfile
 import zipfile
 import tempfile
+from contextlib import nullcontext
 from datetime import datetime, timezone, timedelta
 from io import StringIO
 from pathlib import Path
@@ -20,12 +21,11 @@ from masschange.dataproducts.dataset import Dataset
 from masschange.dataproducts.timeseriesdataproduct import TimeSeriesDataProduct
 from masschange.dataproducts.datasetfactory import DatasetFactory
 from masschange.dataproducts.utils import resolve_dataset
-from masschange.db.conn import get_db_cursor, get_db_connection, get_conn_pool
+from masschange.db.conn import get_db_cursor
 from masschange.ingest.executor.datafilereaders.filter import EqualsFilter, DataFilter
 from masschange.ingest.overwritebehaviours import ReaderOverwriteBehavior
-from masschange.ingest.utils.offred_aggregation_strategy import OffredAggregationStrategy
 from masschange.utils.misc import get_human_readable_elapsed_since
-from masschange.db.data.caggs import refresh_continuous_aggregates
+from masschange.db.data.caggrefreshqueue import enqueue_refresh
 from masschange.db.ensure import ensure_database_exists
 from masschange.db.data.ensure import ensure_dataset_table_exists, ensure_dataset_caggs_exist
 from masschange.db.metadata.ensure import ensure_metadata_tables_exist
@@ -103,7 +103,17 @@ def get_zipped_input_iterable(root_dir: str,
         log.debug(f'cleaning up {temp_dir}')
         shutil.rmtree(temp_dir)
 
-def delete_overlapping_data(dataset: Dataset, data_temporal_span: TimeSpan, src_filepath:str =None):
+def _cursor_or_new(cur=None):
+    """Use the caller's cursor (joining its transaction) if provided, else a new self-committing cursor"""
+    return nullcontext(cur) if cur is not None else get_db_cursor()
+
+
+def delete_overlapping_data(dataset: Dataset, data_temporal_span: TimeSpan, src_filepath: str = None,
+                            cur=None) -> TimeSpan:
+    """
+    Delete existing data which the data being ingested replaces.
+    :return: the span within which rows may have been deleted
+    """
 
     if dataset.product.get_reader().OVERWRITE_BEHAVIOR ==  ReaderOverwriteBehavior.OVERWRITE_ROWS_WITH_MATCHING_SRC_FNAME:
         # TODO: generalise this, instead of hardcoding for OFFRED
@@ -112,13 +122,16 @@ def delete_overlapping_data(dataset: Dataset, data_temporal_span: TimeSpan, src_
         # maximum_expected_file_temporal_duration
         end_padding = max(maximum_expected_file_temporal_duration - data_temporal_span.duration, timedelta(0)) / 2
         deletion_constraint_span = TimeSpan(begin=data_temporal_span.begin - end_padding, end=data_temporal_span.end + end_padding)
-        delete_overlapping_data_by_source_fname(dataset, os.path.basename(src_filepath), limit_to_temporal_span=deletion_constraint_span)
+        delete_overlapping_data_by_source_fname(dataset, os.path.basename(src_filepath),
+                                                limit_to_temporal_span=deletion_constraint_span, cur=cur)
+        return deletion_constraint_span
     else:
-        delete_overlapping_data_by_temporal_bounds(dataset, data_temporal_span)
+        delete_overlapping_data_by_temporal_bounds(dataset, data_temporal_span, cur=cur)
+        return data_temporal_span
 
-def delete_overlapping_data_by_temporal_bounds(dataset: Dataset, data_temporal_span: TimeSpan):
+def delete_overlapping_data_by_temporal_bounds(dataset: Dataset, data_temporal_span: TimeSpan, cur=None):
     table_name = dataset.get_table_name()
-    with get_db_cursor() as cur:
+    with _cursor_or_new(cur) as cur:
         sql = f"""
             DELETE 
             FROM {table_name}
@@ -129,7 +142,8 @@ def delete_overlapping_data_by_temporal_bounds(dataset: Dataset, data_temporal_s
         log.debug(f'purged data from {table_name} for span {data_temporal_span}')
 
 
-def delete_overlapping_data_by_source_fname(dataset: Dataset, source_file_name: str, limit_to_temporal_span: TimeSpan):
+def delete_overlapping_data_by_source_fname(dataset: Dataset, source_file_name: str, limit_to_temporal_span: TimeSpan,
+                                            cur=None):
     '''
     This function is designed for inputs where data of the same product type are distributed across multiple files,
     all covering approximately the same time range. In such scenarios, it is not possible to rely on data span
@@ -153,7 +167,7 @@ def delete_overlapping_data_by_source_fname(dataset: Dataset, source_file_name: 
 
     source_file_name_id = dataset.product.get_reader().get_source_file_id(source_file_name)
 
-    with get_db_cursor() as cur:
+    with _cursor_or_new(cur) as cur:
         sql = f"""
             DELETE 
             FROM {table_name}
@@ -195,29 +209,23 @@ def _recompress_offred_chunks(table_name: str, span: TimeSpan) -> None:
             log.warning(f'Post-reload recompression of {ch} failed: {e}')
 
 
-def ingest_df(df: pd.DataFrame, table_name: str) -> None:
+def ingest_df(df: pd.DataFrame, table_name: str, cur=None) -> None:
     """
+    Bulk-load df into table_name via COPY. If cur is provided, the load joins (and is committed by) the caller's
+    transaction.
     see: https://naysan.ca/2020/05/09/pandas-to-postgresql-using-psycopg2-bulk-insert-performance-benchmark/
     """
     log.info(f'writing data to table {table_name}')
     start_time = time.perf_counter()
-    # TODO: switch this to a context-managed version of get_db_connection()
-    pool = get_conn_pool()
-    conn = get_db_connection()
-    try:
-        buffer = StringIO()
-        df.to_csv(buffer, header=False, index=False)
-        buffer.seek(0)
-        with conn.cursor() as cursor:
-            try:
-                cursor.copy_from(file=buffer, table=table_name, sep=",", null="")
-                conn.commit()
-            except (Exception, psycopg2.DatabaseError) as error:
-                conn.rollback()
-                log.error(f"Error copying to {table_name}: {error}")
-                raise
-    finally:
-        pool.putconn(conn)
+    buffer = StringIO()
+    df.to_csv(buffer, header=False, index=False)
+    buffer.seek(0)
+    with _cursor_or_new(cur) as cur:
+        try:
+            cur.copy_from(file=buffer, table=table_name, sep=",", null="")
+        except (Exception, psycopg2.DatabaseError) as error:
+            log.error(f"Error copying to {table_name}: {error}")
+            raise
     end_time = time.perf_counter()
     log.debug(f"Execution time 'ingest_df()': {end_time - start_time:.4f} seconds")
 
@@ -261,28 +269,23 @@ def ingest_file_to_db(product: DataProduct, src_filepath: Union[str, Path]):
     channel_ids = {f: set(pd_df[f.name]) for f in dataset.product.get_available_fields() if f.is_channel_id_column}
 
     ensure_dataset_table_exists(dataset)
-
-    # special case for OFFRED: execute only if offred_resolve_do_aggregation is True
-    if "OFFRED" in product.get_full_id():
-        if offred_resolve_do_aggregation():
-            ensure_dataset_caggs_exist(dataset)
-    else:
+    if dataset.is_time_series_dataset():
         ensure_dataset_caggs_exist(dataset)
 
     table_name = dataset.get_table_name()
-    delete_overlapping_data(dataset, data_temporal_span, os.path.basename(src_filepath))
 
-    ingest_df(pd_df, table_name)
+    # Delete the data being replaced, load the new data and request a cagg refresh in a single transaction, so that a
+    # failed load neither loses the old data nor leaves the caggs unaware of a change.  The caggs themselves are
+    # refreshed asynchronously by the cagg refresher service.
+    with get_db_cursor() as cur:
+        deletion_span = delete_overlapping_data(dataset, data_temporal_span, src_filepath, cur=cur)
+        ingest_df(pd_df, table_name, cur=cur)
+        if dataset.is_time_series_dataset():
+            changed_span = data_temporal_span.union(deletion_span, allow_disconnected_spans=True)
+            enqueue_refresh(cur, dataset, changed_span)
 
     if "OFFRED" in product.get_full_id():
         _recompress_offred_chunks(table_name, data_temporal_span)
-
-    # special case for OFFRED: execute only if offred_resolve_do_aggregation is True
-    if "OFFRED" in product.get_full_id():
-        if offred_resolve_do_aggregation():
-            refresh_continuous_aggregates(dataset, data_temporal_span)
-    else:
-        refresh_continuous_aggregates(dataset, data_temporal_span)
 
     update_metadata(dataset, data_span=data_temporal_span, channel_ids=channel_ids)
 
@@ -308,21 +311,6 @@ def get_args() -> argparse.Namespace:
                     help='look in tarballs for source data')
 
     return ap.parse_args()
-
-def offred_resolve_do_aggregation() -> bool:
-    """
-    Determines whether aggregation should be executed for the current file.
-    Evaluates the OFFRED_AGGREGATE environment variable. Defaults to False.
-    """
-    # Fetch the environment variable, default to "NONE", and force uppercase
-    strategy_str = os.getenv("OFFRED_AGGREGATE", "NONE").upper()
-
-    # Compare the environment string to the Enum's string value
-    if strategy_str == OffredAggregationStrategy.AFTER_EACH.value:
-        return True
-
-    # If OFFRED_AGGREGATE is NONE, missing, or invalid, do not aggregate
-    return False
 
 if __name__ == '__main__':
     args = get_args()
