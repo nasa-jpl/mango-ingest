@@ -11,7 +11,8 @@ The refreshes run on the connection holding the lock, so the lock outlives any r
 TimescaleDB (2.26.3+) also registers each refresh batch's window in _timescaledb_catalog.continuous_aggs_jobs_refresh_ranges
 and refuses an overlapping refresh (LockNotAvailable).  That happens despite the advisory lock if another client
 refreshes the same caggs, or if a stale registration survives a database restart and its PID is reused by an unrelated
-live backend.  Such a conflict is logged with the registrations involved, and the dataset is retried after a short pause.
+live backend.  On such a conflict the registrations involved are logged and any stale ones deleted; the dataset is then
+retried at once if any were deleted, otherwise after a short pause.
 """
 import argparse
 import logging
@@ -69,29 +70,43 @@ def dataset_refresh_lock(table_name: str) -> Iterator[Tuple[bool, object]]:
                 log.warning(f'Failed to release cagg refresh lock for {table_name}: {e}')
 
 
-def describe_refresh_registrations(table_name: str) -> str:
-    """
-    Describe TimescaleDB's registered refresh windows for the caggs of the dataset with base table table_name, with the
-    backend holding each, for diagnosing a refresh conflict.  A registration whose PID belongs to a backend not running a
-    refresh is stale: it survived its own backend (e.g. across a database restart) and its PID was reused.
-    Relies on TimescaleDB catalog internals, so never raises.
-    """
-    sql = """
-        SELECT c.user_view_name,
-               _timescaledb_functions.to_timestamp(r.start_range),
-               _timescaledb_functions.to_timestamp(r.end_range),
-               r.pid, r.created_at, a.client_addr, a.backend_start,
-               a.pid IS NOT NULL AND a.query ILIKE '%%refresh_continuous_aggregate%%' AS is_refreshing
+# Registered refresh windows of one dataset's caggs (other than this session's own), with the backend now holding each
+# registration's PID.  A registration is stale if its backend is gone, or if its PID now belongs to a backend started
+# after the registration was made, which therefore cannot have made it (the PID was reused, e.g. after a database
+# restart killed the registering refresh).  Relies on TimescaleDB catalog internals (2.26.3+).
+_REFRESH_REGISTRATIONS_CTE = """
+    WITH registrations AS (
+        SELECT r.ctid AS registration_ctid, c.user_view_name, r.start_range, r.end_range, r.pid, r.created_at,
+               a.client_addr, a.backend_start,
+               a.pid IS NULL OR a.backend_start > r.created_at AS is_stale
         FROM _timescaledb_catalog.continuous_aggs_jobs_refresh_ranges r
         JOIN _timescaledb_catalog.continuous_agg c ON c.mat_hypertable_id = r.materialization_id
         LEFT JOIN pg_stat_activity a ON a.pid = r.pid
         WHERE c.user_view_name LIKE %(prefix)s
           AND r.pid <> pg_backend_pid()
-        ORDER BY c.user_view_name, r.start_range
+    )
+"""
+
+
+def _cagg_name_prefix(table_name: str) -> str:
+    return f'{table_name}\\_%'
+
+
+def describe_refresh_registrations(table_name: str) -> str:
+    """
+    Describe TimescaleDB's registered refresh windows for the caggs of the dataset with base table table_name, with the
+    backend holding each, for diagnosing a refresh conflict.  Never raises.
+    """
+    sql = _REFRESH_REGISTRATIONS_CTE + """
+        SELECT user_view_name,
+               _timescaledb_functions.to_timestamp(start_range), _timescaledb_functions.to_timestamp(end_range),
+               pid, created_at, client_addr, backend_start, is_stale
+        FROM registrations
+        ORDER BY user_view_name, start_range
     """
     try:
         with get_db_cursor() as cur:
-            cur.execute(sql, {'prefix': f'{table_name}\\_%'})
+            cur.execute(sql, {'prefix': _cagg_name_prefix(table_name)})
             rows = cur.fetchall()
     except Exception as e:
         return f'(could not read refresh registrations: {e})'
@@ -99,15 +114,44 @@ def describe_refresh_registrations(table_name: str) -> str:
     if len(rows) == 0:
         return '(no other refresh registrations found)'
     lines = []
-    for view, start, end, pid, created_at, client_addr, backend_start, is_refreshing in rows:
-        if is_refreshing:
-            holder = f'live refresh by pid {pid} from {client_addr} (backend started {backend_start})'
-        elif backend_start is not None:
-            holder = f'STALE: pid {pid} was reused by a backend not running a refresh (started {backend_start})'
+    for view, start, end, pid, created_at, client_addr, backend_start, is_stale in rows:
+        if backend_start is None:
+            holder = f'STALE: pid {pid} is gone'
+        elif is_stale:
+            holder = f'STALE: pid {pid} was reused by a backend started later ({backend_start})'
         else:
-            holder = f'pid {pid} is gone (cleared at the next registration)'
+            holder = f'held by pid {pid} from {client_addr} (backend started {backend_start})'
         lines.append(f'{view} [{start}, {end}) registered {created_at}: {holder}')
     return '\n  '.join(lines)
+
+
+def clear_stale_refresh_registrations(table_name: str) -> int:
+    """
+    Delete stale refresh-window registrations (see _REFRESH_REGISTRATIONS_CTE) of the caggs of the dataset with base
+    table table_name, which would otherwise block overlapping refreshes until the backend reusing their PID exits.
+    Takes the lock TimescaleDB takes to register a window, so that this cannot interleave with a registration.
+    Returns the number of registrations deleted, or 0 if they could not be deleted.  Never raises.
+    """
+    sql = _REFRESH_REGISTRATIONS_CTE + """
+        DELETE FROM _timescaledb_catalog.continuous_aggs_jobs_refresh_ranges r
+        USING registrations s
+        WHERE r.ctid = s.registration_ctid AND s.is_stale
+        RETURNING s.user_view_name, s.pid, s.created_at
+    """
+    try:
+        with get_db_cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout = '10s';")
+            cur.execute("LOCK TABLE _timescaledb_catalog.continuous_aggs_jobs_refresh_ranges "
+                        "IN SHARE UPDATE EXCLUSIVE MODE;")
+            cur.execute(sql, {'prefix': _cagg_name_prefix(table_name)})
+            deleted = cur.fetchall()
+    except Exception as e:
+        log.error(f'Failed to clear stale cagg refresh registrations for {table_name}: {e}')
+        return 0
+
+    for view, pid, created_at in deleted:
+        log.warning(f'Cleared stale refresh registration of {view} by pid {pid}, registered {created_at}')
+    return len(deleted)
 
 
 class CaggRefresher:
@@ -177,10 +221,13 @@ class CaggRefresher:
             except psycopg2.errors.LockNotAvailable as e:
                 # Another refresh holds an overlapping window.  Batches refreshed so far are committed, and the requests
                 # are kept, so retry shortly; not a failure of the dataset, so no backoff.
-                self.conflict_retry_after[key] = time.monotonic() + CONFLICT_RETRY_DELAY.total_seconds()
-                log.warning(f'Cagg refresh of {table_name} conflicted with another refresh, retrying in '
-                            f'{CONFLICT_RETRY_DELAY.total_seconds():.0f}s: {str(e).strip()}\n'
+                log.warning(f'Cagg refresh of {table_name} conflicted with another refresh: {str(e).strip()}\n'
                             f'  {describe_refresh_registrations(table_name)}')
+                if clear_stale_refresh_registrations(table_name) > 0:
+                    log.info(f'Retrying cagg refresh of {table_name} now that stale registrations are cleared')
+                else:
+                    self.conflict_retry_after[key] = time.monotonic() + CONFLICT_RETRY_DELAY.total_seconds()
+                    log.info(f'Retrying cagg refresh of {table_name} in {CONFLICT_RETRY_DELAY.total_seconds():.0f}s')
                 return False
             except psycopg2.OperationalError:
                 raise  # database unavailable: not the dataset's fault, so retry without backoff

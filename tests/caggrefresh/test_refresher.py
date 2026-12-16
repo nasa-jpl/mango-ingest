@@ -8,7 +8,7 @@ from masschange.caggrefresher.main import CaggRefresher, dataset_refresh_lock
 from masschange.dataproducts.datasetfactory import DatasetFactory
 from masschange.dataproducts.datasetversion import DatasetVersion
 from masschange.dataproducts.implementations.gracefo.primary.acc1a import GraceFOAcc1ADataProduct
-from masschange.db.conn import get_db_cursor
+from masschange.db.conn import get_db_cursor, get_conn_pool
 from masschange.db.constants.tablenames import CAGG_REFRESH_REQUESTS_TABLE_NAME
 from masschange.db.data import caggrefreshqueue
 from masschange.db.data.caggrefreshqueue import DatasetKey, enqueue_refresh, claim, complete, record_failure, \
@@ -177,6 +177,78 @@ class RefreshQueueTestCase(IngestTestCaseBase):
             processed = CaggRefresher(poll_sleep_delay=timedelta(0)).process_dataset(self.key)
             self.assertFalse(processed)
             self.assertEqual(1, len(_pending_rows()))
+
+    def _register_refresh_window(self, holder_pid: int, created_at_sql: str) -> None:
+        """Plant a TimescaleDB refresh-window registration covering all time on the level-1 cagg"""
+        with get_db_cursor() as cur:
+            cur.execute(f"""
+                INSERT INTO _timescaledb_catalog.continuous_aggs_jobs_refresh_ranges
+                    (materialization_id, start_range, end_range, pid, job_id, created_at)
+                SELECT mat_hypertable_id, -9223372036854775807, 9223372036854775807, %(pid)s, 0, {created_at_sql}
+                FROM _timescaledb_catalog.continuous_agg
+                WHERE user_view_name = %(view)s
+            """, {'pid': holder_pid, 'view': self.dataset.get_table_or_view_name(1)})
+            self.assertEqual(1, cur.rowcount)
+
+    def _registration_count(self) -> int:
+        with get_db_cursor() as cur:
+            cur.execute('SELECT count(*) FROM _timescaledb_catalog.continuous_aggs_jobs_refresh_ranges')
+            return cur.fetchone()[0]
+
+    def _with_other_backend(self, test):
+        """Run test(pid) while another live backend, started now, holds pid"""
+        pool = get_conn_pool()
+        holder = pool.getconn()
+        try:
+            test(holder.get_backend_pid())
+        finally:
+            pool.putconn(holder)
+
+    def test_stale_registration_with_reused_pid_is_cleared_and_refresh_retried(self):
+        self._ingest_all()
+
+        def test(holder_pid):
+            # registered a day before the backend now holding its pid started, so that backend cannot have made it
+            self._register_refresh_window(holder_pid, "now() - interval '1 day'")
+            refresher = CaggRefresher(poll_sleep_delay=timedelta(0))
+            self.assertFalse(refresher.process_dataset(self.key))  # conflict, stale registration cleared
+            self.assertEqual(0, self._registration_count())
+            self.assertTrue(refresher.process_dataset(self.key))  # retried at once, without waiting
+            self.assertEqual([], _pending_rows())
+
+        self._with_other_backend(test)
+
+    def test_live_registration_is_kept_and_refresh_deferred(self):
+        self._ingest_all()
+
+        def test(holder_pid):
+            # registered after the backend holding its pid started: possibly a live refresh, so must be kept
+            self._register_refresh_window(holder_pid, 'clock_timestamp()')
+            try:
+                refresher = CaggRefresher(poll_sleep_delay=timedelta(0))
+                self.assertFalse(refresher.process_dataset(self.key))
+                self.assertEqual(1, self._registration_count())
+                self.assertEqual(0, refresher.process_pending())  # deferred for CONFLICT_RETRY_DELAY
+                self.assertEqual(len(self.input_filepaths), len(_pending_rows()))
+            finally:
+                with get_db_cursor() as cur:
+                    cur.execute('DELETE FROM _timescaledb_catalog.continuous_aggs_jobs_refresh_ranges '
+                                'WHERE pid = %s', (holder_pid,))
+
+        self._with_other_backend(test)
+
+    def test_autocommit_is_reset_when_connection_returns_to_pool(self):
+        pool = get_conn_pool()
+        with get_db_cursor(autocommit=True) as cur:
+            conn = cur.connection
+        reused = pool.getconn()
+        try:
+            if reused is conn:
+                self.assertFalse(reused.autocommit)
+            for pooled in pool._pool:
+                self.assertFalse(pooled.autocommit)
+        finally:
+            pool.putconn(reused)
 
     def test_excluded_products_are_not_refreshed(self):
         with get_db_cursor() as cur:
