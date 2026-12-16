@@ -57,5 +57,5 @@ class GraceFOOffredDataProduct(TimeSeriesDataProduct):
                 timescaledb.orderby      = '"{cls.TIMESTAMP_COLUMN_NAME}" DESC',
                 timescaledb.sparse_index = ''
             );
-            SELECT add_columnstore_policy('public.{table_name}', after => INTERVAL '7 days');
+            CALL add_columnstore_policy('public.{table_name}', after => INTERVAL '7 days', if_not_exists => true);
         """
