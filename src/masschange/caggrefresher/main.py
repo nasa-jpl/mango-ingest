@@ -70,10 +70,15 @@ def dataset_refresh_lock(table_name: str) -> Iterator[Tuple[bool, object]]:
                 log.warning(f'Failed to release cagg refresh lock for {table_name}: {e}')
 
 
-# Registered refresh windows of one dataset's caggs (other than this session's own), with the backend now holding each
-# registration's PID.  A registration is stale if its backend is gone, or if its PID now belongs to a backend started
-# after the registration was made, which therefore cannot have made it (the PID was reused, e.g. after a database
-# restart killed the registering refresh).  Relies on TimescaleDB catalog internals (2.26.3+).
+# Registered refresh windows of one dataset's caggs, with the backend now holding each registration's PID.
+# A registration is stale if its backend is gone, or if its PID now belongs to a backend started after the registration
+# was made, which therefore cannot have made it (the PID was reused, e.g. after a database restart killed the
+# registering refresh).  Relies on TimescaleDB catalog internals (2.26.3+).
+#
+# Note: no filter on pg_backend_pid().  These functions are always called on pool connections that never make refresh
+# registrations themselves.  Filtering out the pool connection's own PID would miss stale registrations whose original
+# PID was reused by that pool connection; the is_stale check below handles all cases safely (a pool connection always
+# starts after any pre-existing registration with its PID, so is_stale is correctly True for such rows).
 _REFRESH_REGISTRATIONS_CTE = """
     WITH registrations AS (
         SELECT r.ctid AS registration_ctid, c.user_view_name, r.start_range, r.end_range, r.pid, r.created_at,
@@ -83,7 +88,6 @@ _REFRESH_REGISTRATIONS_CTE = """
         JOIN _timescaledb_catalog.continuous_agg c ON c.mat_hypertable_id = r.materialization_id
         LEFT JOIN pg_stat_activity a ON a.pid = r.pid
         WHERE c.user_view_name LIKE %(prefix)s
-          AND r.pid <> pg_backend_pid()
     )
 """
 
