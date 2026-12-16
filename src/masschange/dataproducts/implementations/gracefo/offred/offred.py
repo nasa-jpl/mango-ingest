@@ -57,5 +57,15 @@ class GraceFOOffredDataProduct(TimeSeriesDataProduct):
                 timescaledb.orderby      = '"{cls.TIMESTAMP_COLUMN_NAME}" DESC',
                 timescaledb.sparse_index = ''
             );
-            CALL add_columnstore_policy('public.{table_name}', after => INTERVAL '7 days', if_not_exists => true);
+            DO $$
+            DECLARE jid integer;
+            BEGIN
+                SELECT add_columnstore_policy('public.{table_name}', after => INTERVAL '7 days', if_not_exists => true) INTO jid;
+                PERFORM alter_job(jid, scheduled => false);
+            END $$;
         """
+
+    @classmethod
+    def get_cagg_create_statements(cls, dataset, aggregation_level: int) -> str:
+        from masschange.db.data.caggs import get_offred_continuous_aggregate_create_statements
+        return get_offred_continuous_aggregate_create_statements(dataset, aggregation_level)

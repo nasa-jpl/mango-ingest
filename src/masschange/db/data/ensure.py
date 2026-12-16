@@ -71,10 +71,11 @@ def ensure_dataset_caggs_exist(dataset: TimeSeriesDataset) -> None:
 
             delete_caggs(extant_dataset_caggs)
 
+            get_create = getattr(dataset.product, 'get_cagg_create_statements', None)
             cagg_create_statements = [
-                get_continuous_aggregate_create_statements(dataset, agg_level) for
-                agg_level in
-                dataset.product.get_available_aggregation_levels()]
+                get_create(dataset, agg_level) if get_create else
+                get_continuous_aggregate_create_statements(dataset, agg_level)
+                for agg_level in dataset.product.get_available_aggregation_levels()]
             # Population of the new caggs is requested in the same transaction as their creation, and performed by the
             # cagg refresher service
             data_span = dataset.get_data_span()
