@@ -71,6 +71,7 @@ services:
       - 5432:5432
     environment:
       - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_INITDB_ARGS="--data-checksums"
     volumes:
       - $TSDB_PERSIST_ROOT:/home/postgres/pgdata/data
   mango-crawler:
