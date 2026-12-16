@@ -168,7 +168,7 @@ def get_level_refresh_spans(dataset: TimeSeriesDataset, aggregation_level: int, 
     return refresh_spans
 
 
-def refresh_dataset_windows(dataset: TimeSeriesDataset, base_spans: Collection[TimeSpan]) -> None:
+def refresh_dataset_windows(dataset: TimeSeriesDataset, base_spans: Collection[TimeSpan], cur=None) -> None:
     """
     Refresh every continuous aggregate of a dataset over the given (changed) windows of its base table.
 
@@ -177,6 +177,10 @@ def refresh_dataset_windows(dataset: TimeSeriesDataset, base_spans: Collection[T
 
     Callers must ensure that no other refresh of this dataset's caggs runs concurrently (the cagg refresher holds a
     per-dataset advisory lock), as concurrent refreshes within one cagg hierarchy fail in TimescaleDB.
+
+    :param cur: an autocommit cursor to run the refreshes on.  The cagg refresher passes the cursor holding its advisory
+     lock, so that the lock cannot be released (by its connection closing) while a refresh is still running server-side.
+     If None, each refresh runs on its own pooled connection.
     """
     if len(base_spans) == 0:
         return
@@ -184,17 +188,20 @@ def refresh_dataset_windows(dataset: TimeSeriesDataset, base_spans: Collection[T
     log.info(f'refreshing caggs for {dataset.get_table_name()} over {len(base_spans)} requested window(s)')
     for aggregation_level in dataset.product.get_available_aggregation_levels():
         for span in get_level_refresh_spans(dataset, aggregation_level, base_spans):
-            _refresh_continuous_aggregate(dataset, aggregation_level, span)
+            _refresh_continuous_aggregate(dataset, aggregation_level, span, cur=cur)
 
 
-def _refresh_continuous_aggregate(dataset: TimeSeriesDataset, aggregation_level: int, refresh_span: TimeSpan):
+def _refresh_continuous_aggregate(dataset: TimeSeriesDataset, aggregation_level: int, refresh_span: TimeSpan,
+                                  cur=None):
     """Refresh a single cagg over a given span. Never call refresh_continuous_aggregate() with NULL bounds."""
+    if cur is None:
+        # refresh_continuous_aggregate() cannot run inside a transaction block, hence autocommit.
+        with get_db_cursor(autocommit=True) as own_cur:
+            _refresh_continuous_aggregate(dataset, aggregation_level, refresh_span, cur=own_cur)
+        return
 
     materialized_view_name = dataset.get_table_or_view_name(aggregation_level)
     log.debug(f'refreshing cagg {materialized_view_name} over {refresh_span}')
-
-    # refresh_continuous_aggregate() cannot run inside a transaction block, hence autocommit.
-    with get_db_cursor(autocommit=True) as cur:
-        sql = f"CALL refresh_continuous_aggregate('{materialized_view_name}', %(from_dt)s, %(to_dt)s);"
-        cur.execute(sql, {'from_dt': refresh_span.begin, 'to_dt': refresh_span.end})
-        log.debug(f'refreshed cont. agg. {materialized_view_name} for buckets spanning {refresh_span}')
+    sql = f"CALL refresh_continuous_aggregate('{materialized_view_name}', %(from_dt)s, %(to_dt)s);"
+    cur.execute(sql, {'from_dt': refresh_span.begin, 'to_dt': refresh_span.end})
+    log.debug(f'refreshed cont. agg. {materialized_view_name} for buckets spanning {refresh_span}')

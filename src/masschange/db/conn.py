@@ -99,8 +99,24 @@ def get_db_cursor(autocommit: bool = False, **kwargs):
     #     else
     #         raise Exception(e.pgcode)
     except Exception:
-        conn.rollback()
+        if not conn.closed:
+            conn.rollback()
         raise
 
     finally:
-        pool.putconn(conn)
+        _return_conn_to_pool(pool, conn, autocommit)
+
+
+def _return_conn_to_pool(pool: psycopg2.pool.ThreadedConnectionPool, conn, autocommit: bool) -> None:
+    """
+    Return conn to the pool in its default (transactional) state.  autocommit is a property of the connection, so if it
+    were left set, a later get_db_cursor() caller expecting a transaction would silently get one commit per statement.
+    A connection which cannot be reset (e.g. the server closed it) is discarded rather than pooled.
+    """
+    discard = bool(conn.closed)
+    if autocommit and not discard:
+        try:
+            conn.autocommit = False
+        except psycopg2.Error:
+            discard = True
+    pool.putconn(conn, close=discard)

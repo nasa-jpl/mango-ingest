@@ -172,7 +172,7 @@ class RefreshQueueTestCase(IngestTestCaseBase):
         with get_db_cursor() as cur:
             enqueue_refresh(cur, self.dataset, _span(0, 1))
 
-        with dataset_refresh_lock(self.dataset.get_table_name()) as acquired:
+        with dataset_refresh_lock(self.dataset.get_table_name()) as (acquired, _):
             self.assertTrue(acquired)
             processed = CaggRefresher(poll_sleep_delay=timedelta(0)).process_dataset(self.key)
             self.assertFalse(processed)
