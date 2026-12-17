@@ -6,12 +6,16 @@ store, which degrades reads until the chunk is recompressed.  Recompression is n
 several files commonly reload the same chunk (OFFRED files overlap in time, and its chunks are 3h), which would
 recompress, VACUUM and REINDEX the chunk once per file.  The cagg refresher instead recompresses each partially-
 compressed chunk once, over the merged windows of all the refresh requests it claims for a dataset (see
-caggrefresher/main.py), for products with RECOMPRESS_AFTER_RELOAD.
+caggrefresher/main.py), for products with RECOMPRESS_AFTER_RELOAD.  Chunks that this misses (e.g. skipped on a lock
+timeout, or reloaded while the product was excluded from refresh) are found by the refresher's periodic sweep, using
+list_partially_compressed_chunks().
 """
 import logging
-from typing import Collection, List, Tuple
+from datetime import datetime
+from typing import Collection, List, NamedTuple, Tuple
 
 from masschange.db.conn import get_db_cursor
+from masschange.db.data.caggs import cagg_name_like_pattern
 from masschange.utils.timespan import TimeSpan
 
 log = logging.getLogger()
@@ -22,6 +26,34 @@ RECOMPRESS_LOCK_TIMEOUT = '30s'
 
 # _timescaledb_catalog.chunk.status flag of a partially-compressed chunk (CHUNK_STATUS_COMPRESSED_PARTIAL)
 _CHUNK_STATUS_COMPRESSED_PARTIAL = 8
+
+
+class PartiallyCompressedChunk(NamedTuple):
+    hypertable_name: str
+    schema: str
+    name: str
+    range_start: datetime
+    range_end: datetime
+
+
+def list_partially_compressed_chunks(table_name_prefix: str) -> List[PartiallyCompressedChunk]:
+    """
+    Return every partially-compressed chunk of the public hypertables whose names are table_name_prefix followed by '_'
+    (i.e. the tables of a product's datasets: see Dataset.get_table_name), ordered by hypertable then range.
+    Callers must check that each hypertable_name is really one of their datasets' tables.
+    """
+    with get_db_cursor() as cur:
+        cur.execute("""
+            SELECT i.hypertable_name, i.chunk_schema, i.chunk_name, i.range_start, i.range_end
+            FROM timescaledb_information.chunks i
+            JOIN _timescaledb_catalog.chunk c
+              ON c.relid = format('%%I.%%I', i.chunk_schema, i.chunk_name)::regclass
+            WHERE i.hypertable_schema = 'public'
+              AND i.hypertable_name LIKE %(pattern)s ESCAPE '\\'
+              AND c.status & %(partial)s != 0
+            ORDER BY i.hypertable_name, i.range_start
+        """, {'pattern': cagg_name_like_pattern(table_name_prefix), 'partial': _CHUNK_STATUS_COMPRESSED_PARTIAL})
+        return [PartiallyCompressedChunk(*row) for row in cur.fetchall()]
 
 
 def select_partially_compressed_chunks(table_name: str, spans: Collection[TimeSpan]) -> List[Tuple[str, str]]:
