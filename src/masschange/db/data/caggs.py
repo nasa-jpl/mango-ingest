@@ -1,5 +1,6 @@
 import logging
 import math
+from datetime import timedelta
 from typing import Collection, Iterable, List, Set
 
 from masschange.dataproducts.timeseriesdataset import TimeSeriesDataset
@@ -10,6 +11,13 @@ log = logging.getLogger()
 
 # Maximum estimated input rows per refresh_continuous_aggregate() call. Larger windows are split into equal pieces.
 _REFRESH_CHUNK_MAX_ROW_COUNT = 10e6
+
+# Maximum duration of a single refresh_continuous_aggregate() call, in buckets of the level being refreshed (with a floor
+# of one day).  The row-count estimate above assumes one row per time_series_interval, which badly underestimates
+# multi-series products (OFFRED holds ~10,000 series, so ~4,000 rows/s against an estimated 0.1 rows/s); this cap keeps a
+# large request (e.g. after cagg regeneration) from becoming a single multi-day refresh call.
+_REFRESH_CHUNK_MAX_BUCKETS = 2000
+_REFRESH_CHUNK_MIN_MAX_DURATION = timedelta(days=1)
 
 
 def get_extant_continuous_aggregates(dataset: TimeSeriesDataset) -> Set[str]:
@@ -156,10 +164,13 @@ def get_level_refresh_spans(dataset: TimeSeriesDataset, aggregation_level: int, 
     input_downsampling_ratio = dataset.product.get_available_downsampling_factors()[aggregation_level - 1]
     input_interval = dataset.product.time_series_interval * input_downsampling_ratio
 
+    max_chunk_duration = max(_REFRESH_CHUNK_MIN_MAX_DURATION, bucket_interval * _REFRESH_CHUNK_MAX_BUCKETS)
+
     refresh_spans = []
     for span in merge_spans(padded):
         estimated_row_count = span.duration / input_interval
-        chunk_count = max(1, math.ceil(estimated_row_count / chunk_max_row_count))
+        chunk_count = max(1, math.ceil(estimated_row_count / chunk_max_row_count),
+                          math.ceil(span.duration / max_chunk_duration))
         chunk_duration = span.duration / chunk_count
         for i in range(chunk_count):
             chunk_begin = span.begin + chunk_duration * i

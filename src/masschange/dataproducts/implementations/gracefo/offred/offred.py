@@ -57,15 +57,12 @@ class GraceFOOffredDataProduct(TimeSeriesDataProduct):
                 timescaledb.orderby      = '"{cls.TIMESTAMP_COLUMN_NAME}" DESC',
                 timescaledb.sparse_index = ''
             );
-            DO $$
-            DECLARE jid integer;
-            BEGIN
-                SELECT add_columnstore_policy('public.{table_name}', after => INTERVAL '7 days', if_not_exists => true) INTO jid;
-                PERFORM alter_job(jid, scheduled => false);
-            END $$;
+            -- add_columnstore_policy is a procedure on TimescaleDB 2.31 (CALL, not SELECT), and returns no job id.
+            -- The policy is created paused, so it cannot compress chunks during an initial bulk load or catch-up;
+            -- enable it with alter_job(<job_id>, scheduled => true) once ingest has caught up.
+            CALL add_columnstore_policy('public.{table_name}', after => INTERVAL '7 days', if_not_exists => true);
+            SELECT alter_job(job_id, scheduled => false)
+            FROM timescaledb_information.jobs
+            WHERE proc_name = 'policy_compression'
+              AND hypertable_schema = 'public' AND hypertable_name = '{table_name}';
         """
-
-    @classmethod
-    def get_cagg_create_statements(cls, dataset, aggregation_level: int) -> str:
-        from masschange.db.data.caggs import get_offred_continuous_aggregate_create_statements
-        return get_offred_continuous_aggregate_create_statements(dataset, aggregation_level)
