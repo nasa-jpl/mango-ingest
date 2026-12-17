@@ -211,13 +211,8 @@ def _reject_out_of_range_timestamps(df: pd.DataFrame, product: DataProduct, src_
     return df
 
 
-def _recompress_chunks_after_reload(table_name: str, span: TimeSpan) -> None:
-    """
-    After a reload into compressed chunks, recompress partially-compressed chunks and reclaim row-store space.
-    Only partially-compressed chunks (status & 8) need work; fully-compressed ones are untouched.
-    compress_chunk moves reinserted rows back into the columnstore; VACUUM + REINDEX then reclaim
-    the heap and index bloat left behind by the reload.
-    """
+def _select_partially_compressed_chunks(table_name: str, span: TimeSpan) -> List[tuple]:
+    """Return (schema, name) of table_name's partially-compressed chunks (status & 8) overlapping span."""
     with get_db_cursor() as cur:
         cur.execute("""
             SELECT i.chunk_schema, i.chunk_name
@@ -231,6 +226,23 @@ def _recompress_chunks_after_reload(table_name: str, span: TimeSpan) -> None:
               AND c.status & 8 != 0
         """, {'table_name': table_name, 'from_dt': span.begin, 'to_dt': span.end})
         chunks = cur.fetchall()
+    return chunks
+
+
+def _recompress_chunks_after_reload(table_name: str, span: TimeSpan) -> None:
+    """
+    After a reload into compressed chunks, recompress partially-compressed chunks and reclaim row-store space.
+    Only partially-compressed chunks (status & 8) need work; fully-compressed ones are untouched.
+    compress_chunk moves reinserted rows back into the columnstore; VACUUM + REINDEX then reclaim
+    the heap and index bloat left behind by the reload.
+    Best-effort: runs after the reload has committed, so never raises.
+    """
+    try:
+        chunks = _select_partially_compressed_chunks(table_name, span)
+    except Exception as e:
+        # The reload has already committed: failing here would report a successful ingest as failed
+        log.warning(f'Post-reload recompression of {table_name} skipped: could not select chunks: {e}')
+        return
 
     for schema, name in chunks:
         ch = f'{schema}.{name}'
