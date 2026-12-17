@@ -4,6 +4,8 @@ version: '3'
 #  simultaneous offred ingestion processes, which have exceptionally-high memory requirements
 #  these workers use a common base configuration and are differentiated by an environment variable that controls whether
 #  they will pick up offred ingestion tasks or not
+# workers only load data: each load records a cagg refresh request in the same transaction, and the caggs are refreshed
+#  asynchronously by mango-cagg-refresher
 x-mango-ingest-worker-common-env: &mango-ingest-worker-common-env
   DATA_ROOT: /data
   SOURCE_DATA_ROOT_SUBPATH: ${SOURCE_DATA_ROOT_SUBPATH}
@@ -22,7 +24,7 @@ x-mango-ingest-worker-base: &mango-ingest-worker-base
       condition: service_completed_successfully
   networks:
     - mango-backend
-  restart: 'always'
+  restart: 'unless-stopped'
   volumes:
     - $DATA_ROOT:/data
     - ${OFFRED_METADATA_FILEPATH}:/sensitive/offred_fields_metadata.json:ro
@@ -39,7 +41,7 @@ services:
         condition: service_completed_successfully
     networks:
       - mango-backend
-    restart: 'always'
+    restart: 'unless-stopped'
     ports:
       - 8000:8000
     environment:
@@ -58,7 +60,9 @@ services:
     command: /app/masschange/start_api.sh
   mango-db:
     user: "${MANGO_UID}:${MANGO_GID}"
-    image: 'timescale/timescaledb-ha:pg16'
+    image: 'timescale/timescaledb-ha:pg16.16-ts2.31.2'
+    shm_size: '2gb'
+    stop_grace_period: '10m'
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U postgres" ]
       interval: 1s
@@ -66,13 +70,15 @@ services:
       timeout: 10s
     networks:
       - mango-backend
-    restart: always
+    restart: unless-stopped
     ports:
       - 5432:5432
     environment:
       - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_INITDB_ARGS=--data-checksums
     volumes:
       - $TSDB_PERSIST_ROOT:/home/postgres/pgdata/data
+      - ./020_masschange_settings.sh:/docker-entrypoint-initdb.d/020_masschange_settings.sh:ro
   mango-crawler:
     build: .
     depends_on:
@@ -82,7 +88,7 @@ services:
         condition: service_completed_successfully
     networks:
       - mango-backend
-    restart: 'always'
+    restart: 'unless-stopped'
     environment:
       - DATA_ROOT=/data
       - SOURCE_DATA_ROOT_SUBPATH
@@ -110,6 +116,30 @@ services:
     environment:
       <<: *mango-ingest-worker-common-env
       MAY_INGEST_OFFRED: 1
+  mango-cagg-refresher:
+    build: .
+    depends_on:
+      mango-db:
+        condition: service_healthy
+      mango-ensure:
+        condition: service_completed_successfully
+    networks:
+      - mango-backend
+    restart: 'unless-stopped'
+    environment:
+      - TSDB_HOST
+      - TSDB_PORT
+      - TSDB_PASSWORD=${DB_PASSWORD}
+      - CAGG_REFRESH_EXCLUDE_PRODUCTS
+      - CAGG_REFRESH_MAX_SPAN_HOURS_PER_PASS
+      - CAGG_REFRESH_RECOMPRESS_SWEEP_MINUTES
+      - CAGG_REFRESH_RECOMPRESS_SWEEP_MAX_CHUNKS
+    deploy:
+      mode: replicated
+      # safe to increase: refreshes are serialised per-dataset by advisory lock, and distinct datasets refresh in parallel
+      replicas: 1
+    user: root
+    command: python /app/masschange/src/masschange/caggrefresher/main.py --loop
   mango-ensure:
     build: .
     depends_on:
