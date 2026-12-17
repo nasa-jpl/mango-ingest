@@ -13,7 +13,7 @@ from masschange.db.conn import get_db_cursor, get_conn_pool
 from masschange.db.constants.tablenames import CAGG_REFRESH_REQUESTS_TABLE_NAME
 from masschange.db.data import caggrefreshqueue
 from masschange.db.data.caggrefreshqueue import DatasetKey, enqueue_refresh, claim, complete, record_failure, \
-    list_pending_datasets
+    list_pending_datasets, BACKOFF_MAX
 from masschange.db.data.caggs import merge_spans, get_level_refresh_spans, delete_caggs, \
     get_extant_continuous_aggregates, _floor_to_bucket, _TIMESCALEDB_BUCKET_ORIGIN
 from masschange.ingest.executor import ingest
@@ -257,6 +257,18 @@ class RefreshQueueTestCase(IngestTestCaseBase):
         refresher = CaggRefresher(poll_sleep_delay=timedelta(0), excluded_product_ids=[self.product.get_full_id()])
         self.assertEqual(0, refresher.process_pending())
         self.assertEqual(1, len(_pending_rows()))
+
+    def test_list_pending_datasets_with_extreme_attempts(self):
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(0, 1))
+        with get_db_cursor() as cur:
+            cur.execute(
+                f"UPDATE {CAGG_REFRESH_REQUESTS_TABLE_NAME} SET attempts = 1000, last_attempt_at = NOW()"
+            )
+        # Must not raise (overflow was: power(2,1000) * interval raises 'interval out of range')
+        result = list_pending_datasets()
+        # With attempts=1000 and last_attempt_at=NOW(), the dataset is in backoff (BACKOFF_MAX applied)
+        self.assertEqual([], result)
 
 
 class BucketAlignmentTestCase(unittest.TestCase):

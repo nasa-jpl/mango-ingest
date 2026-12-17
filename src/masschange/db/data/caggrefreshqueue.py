@@ -86,7 +86,7 @@ def list_pending_datasets() -> List[DatasetKey]:
         HAVING bool_and(
             last_attempt_at IS NULL
             OR last_attempt_at + LEAST(
-                    power(2, attempts) * %(backoff_base)s::interval,
+                    power(2, LEAST(attempts, 10)) * %(backoff_base)s::interval,
                     %(backoff_max)s::interval
                ) <= NOW()
         )

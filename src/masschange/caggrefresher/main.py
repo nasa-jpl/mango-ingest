@@ -174,6 +174,10 @@ class CaggRefresher:
                 log.warning(f'Database unavailable, retrying in {self.db_error_sleep_delay.total_seconds():.0f}s: {e}')
                 time.sleep(self.db_error_sleep_delay.total_seconds())
                 continue
+            except Exception as e:
+                log.error(f'Unexpected error in process_pending(), retrying in {self.db_error_sleep_delay.total_seconds():.0f}s: {e}')
+                time.sleep(self.db_error_sleep_delay.total_seconds())
+                continue
 
             if processed_count == 0:
                 if not loop_forever:
