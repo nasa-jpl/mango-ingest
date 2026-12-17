@@ -219,10 +219,10 @@ def _recompress_chunks_after_reload(table_name: str, span: TimeSpan) -> None:
     """
     with get_db_cursor() as cur:
         cur.execute("""
-            SELECT c.schema_name, c.table_name
-            FROM _timescaledb_catalog.chunk c
-            JOIN timescaledb_information.chunks i
-              ON i.chunk_schema = c.schema_name AND i.chunk_name = c.table_name
+            SELECT i.chunk_schema, i.chunk_name
+            FROM timescaledb_information.chunks i
+            JOIN _timescaledb_catalog.chunk c
+              ON c.relid = format('%%I.%%I', i.chunk_schema, i.chunk_name)::regclass
             WHERE i.hypertable_schema = 'public'
               AND i.hypertable_name   = %(table_name)s
               AND i.range_start       <  %(to_dt)s
