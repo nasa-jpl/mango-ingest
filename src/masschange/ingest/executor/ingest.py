@@ -210,29 +210,33 @@ def _reject_out_of_range_timestamps(df: pd.DataFrame, product: DataProduct, src_
     return df
 
 
-def _recompress_offred_chunks(table_name: str, span: TimeSpan) -> None:
+def _recompress_chunks_after_reload(table_name: str, span: TimeSpan) -> None:
     """
-    After a reload into compressed OFFRED chunks, recompress and reclaim row-store space.
-    compress_chunk moves reinserted rows back into the columnstore; VACUUM + REINDEX then
-    reclaim the heap and index bloat left behind by the reload.
+    After a reload into compressed chunks, recompress partially-compressed chunks and reclaim row-store space.
+    Only partially-compressed chunks (status & 8) need work; fully-compressed ones are untouched.
+    compress_chunk moves reinserted rows back into the columnstore; VACUUM + REINDEX then reclaim
+    the heap and index bloat left behind by the reload.
     """
     with get_db_cursor() as cur:
         cur.execute("""
-            SELECT chunk_schema, chunk_name
-            FROM timescaledb_information.chunks
-            WHERE hypertable_schema = 'public'
-              AND hypertable_name   = %(table_name)s
-              AND range_start       <= %(to_dt)s
-              AND range_end         >= %(from_dt)s
-              AND is_compressed     = true
+            SELECT c.schema_name, c.table_name
+            FROM _timescaledb_catalog.chunk c
+            JOIN timescaledb_information.chunks i
+              ON i.chunk_schema = c.schema_name AND i.chunk_name = c.table_name
+            WHERE i.hypertable_schema = 'public'
+              AND i.hypertable_name   = %(table_name)s
+              AND i.range_start       <  %(to_dt)s
+              AND i.range_end         >  %(from_dt)s
+              AND c.status & 8 != 0
         """, {'table_name': table_name, 'from_dt': span.begin, 'to_dt': span.end})
-        chunks = [(row[0], row[1]) for row in cur.fetchall()]
+        chunks = cur.fetchall()
 
     for schema, name in chunks:
         ch = f'{schema}.{name}'
         log.info(f'Recompressing {ch} after reload into compressed chunk')
         try:
             with get_db_cursor() as cur:
+                cur.execute("SET LOCAL lock_timeout = '30s'")
                 cur.execute('SELECT compress_chunk(%s, if_not_compressed => true)', (ch,))
             with get_db_cursor(autocommit=True) as cur:
                 cur.execute(f'VACUUM {schema}.{name}')
@@ -318,12 +322,12 @@ def ingest_file_to_db(product: DataProduct, src_filepath: Union[str, Path]):
         cur.execute("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0")
         deletion_span = delete_overlapping_data(dataset, data_temporal_span, src_filepath, cur=cur)
         ingest_df(pd_df, table_name, cur=cur)
+        changed_span = data_temporal_span.union(deletion_span, allow_disconnected_spans=True)
         if dataset.is_time_series_dataset():
-            changed_span = data_temporal_span.union(deletion_span, allow_disconnected_spans=True)
             enqueue_refresh(cur, dataset, changed_span)
 
-    if "OFFRED" in product.get_full_id():
-        _recompress_offred_chunks(table_name, data_temporal_span)
+    if product.RECOMPRESS_AFTER_RELOAD:
+        _recompress_chunks_after_reload(table_name, changed_span)
 
     update_metadata(dataset, data_span=data_temporal_span, channel_ids=channel_ids)
 

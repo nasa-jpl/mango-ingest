@@ -38,6 +38,10 @@ class DataProduct(ABC):
     # that corrupt cagg invalidation ranges.  Other products may have legitimate pre-launch rows.
     REJECT_OUT_OF_RANGE_TIMESTAMPS: bool = False
 
+    # Recompress partially-compressed chunks after a reload (DELETE + COPY into compressed hypertable).
+    # Only needed for products that use columnstore compression.
+    RECOMPRESS_AFTER_RELOAD: bool = False
+
     @classmethod
     def get_full_id(cls) -> str:
         return f'{cls.mission.id}_{cls.id_suffix}'
