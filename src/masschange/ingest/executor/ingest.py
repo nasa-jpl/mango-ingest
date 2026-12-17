@@ -191,7 +191,7 @@ def _reject_out_of_range_timestamps(df: pd.DataFrame, product: DataProduct, src_
     ts_col = product.TIMESTAMP_COLUMN_NAME
     launch_date = getattr(getattr(product, 'mission', None), 'launch_date', None)
     # DataFrame timestamps are tz-naive (UTC); compare with tz-naive bounds.
-    upper_bound = datetime.utcnow() + _MAX_FUTURE_DELTA
+    upper_bound = datetime.now(timezone.utc).replace(tzinfo=None) + _MAX_FUTURE_DELTA
     launch_naive = launch_date.replace(tzinfo=None) if launch_date is not None else None
 
     mask = df[ts_col] <= upper_bound
@@ -295,7 +295,8 @@ def ingest_file_to_db(product: DataProduct, src_filepath: Union[str, Path]):
 
     filters = get_data_filters(dataset)
     pd_df: pd.DataFrame = reader.load_data_from_file(src_filepath, filters=filters)
-    pd_df = _reject_out_of_range_timestamps(pd_df, product, src_filepath)
+    if product.REJECT_OUT_OF_RANGE_TIMESTAMPS:
+        pd_df = _reject_out_of_range_timestamps(pd_df, product, src_filepath)
 
     data_temporal_span = TimeSpan(begin=min(pd_df[product.TIMESTAMP_COLUMN_NAME]).replace(tzinfo=timezone.utc),
                                   end=max(pd_df[product.TIMESTAMP_COLUMN_NAME]).replace(tzinfo=timezone.utc))

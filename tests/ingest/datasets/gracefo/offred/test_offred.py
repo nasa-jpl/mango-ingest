@@ -1,8 +1,13 @@
+import logging
 import unittest
 import os
 from datetime import datetime, timezone
 from typing import Union
+
+import pandas as pd
+
 from masschange.dataproducts.implementations.gracefo.offred.offred import GraceFOOffredDataProduct
+from masschange.ingest.executor.ingest import _reject_out_of_range_timestamps
 from tests.ingest.datasets.base import DatasetReaderTestCaseBase
 from masschange.ingest.executor.datafilereaders.gracefo.offred.offred import GraceFOOffredDataFileReader
 from masschange.ingest.executor.datafilereaders.base_columns import AsciiDataFileReaderColumn
@@ -51,6 +56,44 @@ class GraceFOOffredDatasetReaderTestCase(DatasetReaderTestCaseBase):
          'DDD.en', 'un_d', None, None, 'ZZZZ',
          datetime(2022, 4, 7, 2, 22, 13, 777000, tzinfo=timezone.utc))
     ]
+
+class OffredTimestampRejectionTestCase(unittest.TestCase):
+    """Unit tests for OFFRED-specific out-of-range timestamp filtering (no DB required)."""
+
+    product = GraceFOOffredDataProduct()
+    ts_col = GraceFOOffredDataProduct.TIMESTAMP_COLUMN_NAME
+
+    def _make_df(self, timestamps):
+        return pd.DataFrame({self.ts_col: [pd.Timestamp(ts) for ts in timestamps]})
+
+    def test_gps_epoch_row_is_rejected(self):
+        gps_epoch = datetime(1980, 1, 6)
+        valid = datetime(2022, 4, 7, 2, 22, 12)
+        df = self._make_df([gps_epoch, valid])
+        with self.assertLogs(level=logging.WARNING) as cm:
+            result = _reject_out_of_range_timestamps(df, self.product, 'fake_file.csv')
+        self.assertEqual(1, len(result))
+        self.assertEqual(pd.Timestamp(valid), result.iloc[0][self.ts_col])
+        self.assertTrue(any('Rejected' in msg for msg in cm.output))
+
+    def test_pre_launch_row_is_rejected(self):
+        pre_launch = datetime(2000, 1, 1, 12, 0, 0)
+        valid = datetime(2022, 4, 7, 2, 22, 12)
+        df = self._make_df([pre_launch, valid])
+        result = _reject_out_of_range_timestamps(df, self.product, 'fake_file.csv')
+        self.assertEqual(1, len(result))
+
+    def test_all_valid_rows_pass_through(self):
+        df = self._make_df([datetime(2022, 4, 7, 2, 22, 12), datetime(2023, 1, 1)])
+        result = _reject_out_of_range_timestamps(df, self.product, 'fake_file.csv')
+        self.assertEqual(2, len(result))
+
+    def test_reject_all_raises_empty_product_exception(self):
+        from masschange.ingest.executor.errors import EmptyProductException
+        df = self._make_df([datetime(1980, 1, 6)])
+        with self.assertRaises(EmptyProductException):
+            _reject_out_of_range_timestamps(df, self.product, 'fake_file.csv')
+
 
 if __name__ == '__main__':
     unittest.main()
