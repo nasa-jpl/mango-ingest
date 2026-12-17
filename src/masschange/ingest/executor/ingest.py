@@ -27,6 +27,7 @@ from masschange.ingest.overwritebehaviours import ReaderOverwriteBehavior
 from masschange.utils.misc import get_human_readable_elapsed_since
 from masschange.db.data.caggrefreshqueue import enqueue_refresh
 from masschange.db.ensure import ensure_database_exists
+from masschange.db.ingestmanagement.ensure import ensure_cagg_refresh_request_table_exists
 from masschange.db.data.ensure import ensure_dataset_table_exists, ensure_dataset_caggs_exist
 from masschange.db.metadata.ensure import ensure_metadata_tables_exist
 from masschange.ingest.utils.enumeration import enumerate_files_in_dir_tree, order_filepaths_by_filename
@@ -362,6 +363,7 @@ if __name__ == '__main__':
     database_name = os.environ['TSDB_DATABASE']
     ensure_database_exists(database_name)
     ensure_metadata_tables_exist()
+    ensure_cagg_refresh_request_table_exists()  # every ingest enqueues cagg refresh requests
 
     start = datetime.now()
     log.info(f'starting ingest of {args.dataset.get_full_id()} from {args.src} begin')
