@@ -239,17 +239,11 @@ class RefreshQueueTestCase(IngestTestCaseBase):
         self._with_other_backend(test)
 
     def test_autocommit_is_reset_when_connection_returns_to_pool(self):
+        with get_db_cursor(autocommit=True):
+            pass
         pool = get_conn_pool()
-        with get_db_cursor(autocommit=True) as cur:
-            conn = cur.connection
-        reused = pool.getconn()
-        try:
-            if reused is conn:
-                self.assertFalse(reused.autocommit)
-            for pooled in pool._pool:
-                self.assertFalse(pooled.autocommit)
-        finally:
-            pool.putconn(reused)
+        for conn in pool._pool:
+            self.assertFalse(conn.autocommit)
 
     def test_excluded_products_are_not_refreshed(self):
         with get_db_cursor() as cur:

@@ -87,13 +87,15 @@ _REFRESH_REGISTRATIONS_CTE = """
         FROM _timescaledb_catalog.continuous_aggs_jobs_refresh_ranges r
         JOIN _timescaledb_catalog.continuous_agg c ON c.mat_hypertable_id = r.materialization_id
         LEFT JOIN pg_stat_activity a ON a.pid = r.pid
-        WHERE c.user_view_name LIKE %(prefix)s
+        -- is_stale assumes a monotonic server clock; re-verify catalog semantics on each TimescaleDB upgrade.
+        WHERE c.user_view_name LIKE %(prefix)s ESCAPE '\\'
     )
 """
 
 
 def _cagg_name_prefix(table_name: str) -> str:
-    return f'{table_name}\\_%'
+    escaped = table_name.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    return escaped + '\\_%'
 
 
 def describe_refresh_registrations(table_name: str) -> str:
@@ -120,7 +122,7 @@ def describe_refresh_registrations(table_name: str) -> str:
     lines = []
     for view, start, end, pid, created_at, client_addr, backend_start, is_stale in rows:
         if backend_start is None:
-            holder = f'STALE: pid {pid} is gone'
+            holder = f'pid {pid}: status unknown (pg_stat_activity access unavailable or backend gone)'
         elif is_stale:
             holder = f'STALE: pid {pid} was reused by a backend started later ({backend_start})'
         else:

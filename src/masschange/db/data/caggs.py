@@ -25,10 +25,12 @@ _REFRESH_CHUNK_MIN_MAX_DURATION = timedelta(days=1)
 
 def get_extant_continuous_aggregates(dataset: TimeSeriesDataset) -> Set[str]:
     with get_db_cursor() as cur:
-        sql = f"""select table_name from information_schema.views where table_name like '{dataset.get_table_name()}_%';"""
-        cur.execute(sql)
-        results = cur.fetchall()
-        return {result[0] for result in results}
+        escaped = dataset.get_table_name().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        cur.execute(
+            "SELECT table_name FROM information_schema.views WHERE table_name LIKE %s ESCAPE '\\'",
+            (escaped + '_%',)
+        )
+        return {row[0] for row in cur.fetchall()}
 
 
 def delete_caggs(table_names: Collection[str]):
@@ -87,63 +89,6 @@ def _floor_to_bucket(ts: datetime, bucket_interval: timedelta) -> datetime:
     """Floor ts down to the nearest bucket-aligned boundary using TimescaleDB's default origin."""
     offset = (ts - _TIMESCALEDB_BUCKET_ORIGIN) // bucket_interval
     return _TIMESCALEDB_BUCKET_ORIGIN + offset * bucket_interval
-
-
-def get_offred_continuous_aggregate_create_statements(dataset: TimeSeriesDataset, aggregation_level: int) -> str:
-    # Development prototype of special case behaviour to test performance impact - edunn 20260318
-    aggregation_interval_seconds = dataset.product.get_nominal_data_interval(aggregation_level).total_seconds()
-    source_base_name = dataset.get_table_or_view_name(aggregation_level - 1)
-    new_view_base_name = dataset.get_table_or_view_name(aggregation_level)
-    new_int_view_name = f'{new_view_base_name}int'
-    new_float_view_name = f'{new_view_base_name}float'
-
-    bucket_expr = f"time_bucket(INTERVAL '{aggregation_interval_seconds} SECOND', src.{dataset.product.TIMESTAMP_COLUMN_NAME})"
-    channel_id_columns = sorted(
-        field.name for field in dataset.product.get_available_fields() if field.is_channel_id_column)
-    channel_id_select_block = ''.join(f'{column}, ' for column in channel_id_columns)
-    group_by_expr = ', '.join([bucket_expr] + channel_id_columns)
-    int_source_name = f'{source_base_name}int' if aggregation_level > 1 else source_base_name
-    value_int_min_src = 'value_int_min' if aggregation_level > 1 else 'value_int'
-    value_int_max_src = 'value_int_max' if aggregation_level > 1 else 'value_int'
-    float_source_name = f'{source_base_name}float' if aggregation_level > 1 else source_base_name
-    value_float_min_src = 'value_float_min' if aggregation_level > 1 else 'value_float'
-    value_float_max_src = 'value_float_max' if aggregation_level > 1 else 'value_float'
-
-    return f"""
-             ---- create int matviews
-            CREATE MATERIALIZED VIEW {new_int_view_name}
-            WITH (timescaledb.continuous) AS
-            SELECT {bucket_expr} AS {dataset.product.TIMESTAMP_COLUMN_NAME}, {channel_id_select_block}
-            MIN({value_int_min_src}) FILTER (WHERE {value_int_min_src} IS NOT NULL) as value_int_min ,
-            MAX({value_int_max_src}) FILTER (WHERE {value_int_max_src} IS NOT NULL) as value_int_max
-            FROM {int_source_name} as src
-            GROUP BY {group_by_expr}
-            WITH NO DATA;
-
-             ---- create float matviews
-            CREATE MATERIALIZED VIEW {new_float_view_name}
-            WITH (timescaledb.continuous) AS
-            SELECT {bucket_expr} AS {dataset.product.TIMESTAMP_COLUMN_NAME}, {channel_id_select_block}
-            MIN({value_float_min_src}) FILTER (WHERE {value_float_min_src} IS NOT NULL) as value_float_min,
-            MAX({value_float_max_src}) FILTER (WHERE {value_float_max_src} IS NOT NULL) as value_float_max
-            FROM {float_source_name} as src
-            GROUP BY {group_by_expr}
-            WITH NO DATA;
-
-             ---- disable realtime aggregation
-             -- RTA is prohibitively expensive, so data availability will be determined by the values used in the continuous
-             -- aggregation refresh policy
-            ALTER MATERIALIZED VIEW {new_int_view_name} set (timescaledb.materialized_only = true);
-            ALTER MATERIALIZED VIEW {new_float_view_name} set (timescaledb.materialized_only = true);
-            
-             ---- create union view as base name
-            CREATE VIEW {new_view_base_name} AS
-              SELECT {dataset.product.TIMESTAMP_COLUMN_NAME}, {channel_id_select_block} value_int_min, value_int_max, NULL as value_float_min, NULL as value_float_max from {new_int_view_name}
-              UNION ALL
-              SELECT {dataset.product.TIMESTAMP_COLUMN_NAME}, {channel_id_select_block} NULL as value_int_min, NULL as value_int_max, value_float_min, value_float_max from {new_float_view_name}
-              ;
-              
-        """
 
 
 def merge_spans(spans: Iterable[TimeSpan]) -> List[TimeSpan]:

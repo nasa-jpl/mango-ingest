@@ -58,7 +58,12 @@ def ensure_dataset_caggs_exist(dataset: TimeSeriesDataset) -> None:
         try:
             _ensure_dataset_caggs_exist(dataset)
         finally:
-            lock_cur.execute("SELECT pg_advisory_unlock(hashtext(%s));", (lock_key,))
+            try:
+                lock_cur.execute("SELECT pg_advisory_unlock(hashtext(%s));", (lock_key,))
+            except Exception as e:
+                log.error(f'pg_advisory_unlock failed for {lock_key}, discarding connection: {e}')
+                lock_cur.connection.close()  # mark closed so _return_conn_to_pool discards it
+                raise
 
 
 def _ensure_dataset_caggs_exist(dataset: TimeSeriesDataset) -> None:
@@ -85,9 +90,7 @@ def _ensure_dataset_caggs_exist(dataset: TimeSeriesDataset) -> None:
 
             delete_caggs(extant_dataset_caggs)
 
-            get_create = getattr(dataset.product, 'get_cagg_create_statements', None)
             cagg_create_statements = [
-                get_create(dataset, agg_level) if get_create else
                 get_continuous_aggregate_create_statements(dataset, agg_level)
                 for agg_level in dataset.product.get_available_aggregation_levels()]
             # Population of the new caggs is requested in the same transaction as their creation, and performed by the
