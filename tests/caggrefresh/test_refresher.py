@@ -132,12 +132,12 @@ class RefreshQueueTestCase(IngestTestCaseBase):
     def test_complete_keeps_requests_arriving_after_claim(self):
         with get_db_cursor() as cur:
             enqueue_refresh(cur, self.dataset, _span(0, 1))
-        max_id, spans = claim(self.key)
+        ids, spans = claim(self.key)
         self.assertEqual([_span(0, 1)], spans)
 
         with get_db_cursor() as cur:
             enqueue_refresh(cur, self.dataset, _span(2, 3))
-        self.assertEqual(1, complete(self.key, max_id))
+        self.assertEqual(1, complete(self.key, ids))
 
         remaining = _pending_rows()
         self.assertEqual(1, len(remaining))
@@ -163,10 +163,10 @@ class RefreshQueueTestCase(IngestTestCaseBase):
     def test_record_failure_only_marks_claimed_requests(self):
         with get_db_cursor() as cur:
             enqueue_refresh(cur, self.dataset, _span(0, 1))
-        max_id, _ = claim(self.key)
+        ids, _ = claim(self.key)
         with get_db_cursor() as cur:
             enqueue_refresh(cur, self.dataset, _span(2, 3))
-        record_failure(self.key, max_id, 'err')
+        record_failure(self.key, ids, 'err')
         self.assertEqual([1, 0], [row[3] for row in _pending_rows()])
 
     def test_dataset_held_by_another_refresher_is_skipped(self):
@@ -269,6 +269,49 @@ class RefreshQueueTestCase(IngestTestCaseBase):
         result = list_pending_datasets()
         # With attempts=1000 and last_attempt_at=NOW(), the dataset is in backoff (BACKOFF_MAX applied)
         self.assertEqual([], result)
+
+    def test_complete_does_not_delete_concurrently_inserted_request(self):
+        pool = get_conn_pool()
+        conn_a = pool.getconn()
+        conn_b = pool.getconn()
+        try:
+            # Worker A inserts, does not commit yet
+            cur_a = conn_a.cursor()
+            cur_a.execute(
+                f"INSERT INTO {CAGG_REFRESH_REQUESTS_TABLE_NAME} "
+                f"(product_id_str, version, instrument_id, span_begin, span_end) "
+                f"VALUES (%(product_id_str)s, %(version)s, %(instrument_id)s, %(span_begin)s, %(span_end)s)",
+                {**self.key.as_params(), 'span_begin': _span(0, 1).begin, 'span_end': _span(0, 1).end}
+            )
+
+            # Worker B inserts and commits
+            cur_b = conn_b.cursor()
+            cur_b.execute(
+                f"INSERT INTO {CAGG_REFRESH_REQUESTS_TABLE_NAME} "
+                f"(product_id_str, version, instrument_id, span_begin, span_end) "
+                f"VALUES (%(product_id_str)s, %(version)s, %(instrument_id)s, %(span_begin)s, %(span_end)s)",
+                {**self.key.as_params(), 'span_begin': _span(2, 3).begin, 'span_end': _span(2, 3).end}
+            )
+            conn_b.commit()
+
+            # Refresher claims (only sees B's row)
+            ids, spans = claim(self.key)
+            self.assertEqual(1, len(ids))
+            self.assertEqual([_span(2, 3)], spans)
+
+            # A's transaction commits after claim
+            conn_a.commit()
+
+            # complete() with B's ids must not delete A's row
+            self.assertEqual(1, complete(self.key, ids))
+
+            remaining = _pending_rows()
+            self.assertEqual(1, len(remaining))
+            self.assertEqual(_span(0, 1), TimeSpan(begin=remaining[0][1], end=remaining[0][2]))
+        finally:
+            conn_a.rollback()
+            pool.putconn(conn_a)
+            pool.putconn(conn_b)
 
 
 class BucketAlignmentTestCase(unittest.TestCase):

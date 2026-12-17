@@ -209,9 +209,9 @@ class CaggRefresher:
         except Exception as e:
             # e.g. a product which no longer exists - leave the requests for an operator, but back off
             log.error(f'Failed to resolve dataset {key} for cagg refresh: {e}')
-            max_id, _ = claim(key)
-            if max_id is not None:
-                record_failure(key, max_id, f'dataset resolution failed: {e}')
+            ids, _ = claim(key)
+            if ids:
+                record_failure(key, ids, f'dataset resolution failed: {e}')
             return True
 
         with dataset_refresh_lock(table_name) as (acquired, lock_cur):
@@ -219,8 +219,8 @@ class CaggRefresher:
                 log.debug(f'cagg refresh of {table_name} is held by another refresher - skipping')
                 return False
 
-            max_id, spans = claim(key)
-            if max_id is None:
+            ids, spans = claim(key)
+            if not ids:
                 return True
 
             start = time.perf_counter()
@@ -240,12 +240,12 @@ class CaggRefresher:
             except psycopg2.OperationalError:
                 raise  # database unavailable: not the dataset's fault, so retry without backoff
             except Exception as e:
-                log.error(f'Cagg refresh of {table_name} failed (requests up to id {max_id} kept for retry): {e}')
-                record_failure(key, max_id, f'{e.__class__.__name__}: {e}')
+                log.error(f'Cagg refresh of {table_name} failed (requests up to id {max(ids)} kept for retry): {e}')
+                record_failure(key, ids, f'{e.__class__.__name__}: {e}')
                 return True
 
             self.conflict_retry_after.pop(key, None)
-            deleted_count = complete(key, max_id)
+            deleted_count = complete(key, ids)
             log.info(f'refreshed caggs of {table_name} for {deleted_count} request(s) '
                      f'in {time.perf_counter() - start:.1f}s')
             return True

@@ -97,12 +97,15 @@ def list_pending_datasets() -> List[DatasetKey]:
         return [DatasetKey(*row) for row in cur.fetchall()]
 
 
-def claim(key: DatasetKey) -> Tuple[Optional[int], List[TimeSpan]]:
+def claim(key: DatasetKey) -> Tuple[List[int], List[TimeSpan]]:
     """
-    Return the highest pending request id for the dataset, and the spans of all requests up to and including that id.
-    Requests are not removed: pass the returned id to complete() once every level has been refreshed, so that requests
-    survive a crash mid-cascade, and so that requests arriving meanwhile are kept for the next pass.
-    Returns (None, []) if nothing is pending.
+    Return the ids and spans of all pending requests for the dataset.
+    Requests are not removed: pass the returned ids to complete() once every level has been refreshed, so that
+    requests survive a crash mid-cascade and requests arriving meanwhile are kept for the next pass.
+    Returns ([], []) if nothing is pending.
+
+    Using the exact id list (rather than max_id) prevents complete() from deleting a request whose id was assigned
+    before claim() ran but whose transaction committed after.
 
     Exclusivity between refreshers is provided by the per-dataset advisory lock held by the caller, not by row locks.
     """
@@ -117,36 +120,36 @@ def claim(key: DatasetKey) -> Tuple[Optional[int], List[TimeSpan]]:
         rows = cur.fetchall()
 
     if len(rows) == 0:
-        return None, []
+        return [], []
 
-    max_id = max(row[0] for row in rows)
+    ids = [row[0] for row in rows]
     spans = [TimeSpan(begin=row[1], end=row[2]) for row in rows]
-    return max_id, spans
+    return ids, spans
 
 
-def complete(key: DatasetKey, max_id: int) -> int:
-    """Delete the dataset's requests with id <= max_id.  Returns the number of requests deleted."""
+def complete(key: DatasetKey, ids: List[int]) -> int:
+    """Delete the dataset's requests whose ids were returned by claim().  Returns the number deleted."""
     sql = f"""
         DELETE FROM {CAGG_REFRESH_REQUESTS_TABLE_NAME}
         WHERE {_DATASET_CONDITION}
-            AND id <= %(max_id)s
+            AND id = ANY(%(ids)s)
     """
     params = key.as_params()
-    params['max_id'] = max_id
+    params['ids'] = ids
     with get_db_cursor() as cur:
         cur.execute(sql, params)
         return cur.rowcount
 
 
-def record_failure(key: DatasetKey, max_id: int, err_msg: str) -> None:
-    """Record a failed refresh attempt against the dataset's requests with id <= max_id, starting their backoff."""
+def record_failure(key: DatasetKey, ids: List[int], err_msg: str) -> None:
+    """Record a failed refresh attempt against the dataset's claimed requests, starting their backoff."""
     sql = f"""
         UPDATE {CAGG_REFRESH_REQUESTS_TABLE_NAME}
         SET attempts = attempts + 1, last_attempt_at = NOW(), last_error = %(err_msg)s
         WHERE {_DATASET_CONDITION}
-            AND id <= %(max_id)s
+            AND id = ANY(%(ids)s)
     """
     params = key.as_params()
-    params.update({'max_id': max_id, 'err_msg': err_msg})
+    params.update({'ids': ids, 'err_msg': err_msg})
     with get_db_cursor() as cur:
         cur.execute(sql, params)
