@@ -1,6 +1,6 @@
 import logging
 import math
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Collection, Iterable, List, Set
 
 from masschange.dataproducts.timeseriesdataset import TimeSeriesDataset
@@ -8,6 +8,9 @@ from masschange.db.conn import get_db_cursor
 from masschange.utils.timespan import TimeSpan
 
 log = logging.getLogger()
+
+# TimescaleDB default origin for time_bucket() with sub-month intervals (from the source).
+_TIMESCALEDB_BUCKET_ORIGIN = datetime(2000, 1, 3, tzinfo=timezone.utc)
 
 # Maximum estimated input rows per refresh_continuous_aggregate() call. Larger windows are split into equal pieces.
 _REFRESH_CHUNK_MAX_ROW_COUNT = 10e6
@@ -78,6 +81,12 @@ def get_continuous_aggregate_create_statements(dataset: TimeSeriesDataset, aggre
 
     return create_statement_block
 
+
+
+def _floor_to_bucket(ts: datetime, bucket_interval: timedelta) -> datetime:
+    """Floor ts down to the nearest bucket-aligned boundary using TimescaleDB's default origin."""
+    offset = (ts - _TIMESCALEDB_BUCKET_ORIGIN) // bucket_interval
+    return _TIMESCALEDB_BUCKET_ORIGIN + offset * bucket_interval
 
 
 def get_offred_continuous_aggregate_create_statements(dataset: TimeSeriesDataset, aggregation_level: int) -> str:
@@ -172,10 +181,17 @@ def get_level_refresh_spans(dataset: TimeSeriesDataset, aggregation_level: int, 
         chunk_count = max(1, math.ceil(estimated_row_count / chunk_max_row_count),
                           math.ceil(span.duration / max_chunk_duration))
         chunk_duration = span.duration / chunk_count
+        chunk_begin = span.begin
         for i in range(chunk_count):
-            chunk_begin = span.begin + chunk_duration * i
-            chunk_end = span.end if i == chunk_count - 1 else span.begin + chunk_duration * (i + 1)
+            if i == chunk_count - 1:
+                chunk_end = span.end
+            else:
+                raw_end = span.begin + chunk_duration * (i + 1)
+                chunk_end = _floor_to_bucket(raw_end, bucket_interval)
+                if chunk_end <= chunk_begin:  # guard against zero-width piece from rounding
+                    chunk_end = chunk_begin + bucket_interval
             refresh_spans.append(TimeSpan(begin=chunk_begin, end=chunk_end))
+            chunk_begin = chunk_end
     return refresh_spans
 
 

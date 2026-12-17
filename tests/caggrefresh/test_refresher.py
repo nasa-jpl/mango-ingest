@@ -8,13 +8,14 @@ from masschange.caggrefresher.main import CaggRefresher, dataset_refresh_lock
 from masschange.dataproducts.datasetfactory import DatasetFactory
 from masschange.dataproducts.datasetversion import DatasetVersion
 from masschange.dataproducts.implementations.gracefo.primary.acc1a import GraceFOAcc1ADataProduct
+from masschange.dataproducts.implementations.gracefo.offred.offred import GraceFOOffredDataProduct
 from masschange.db.conn import get_db_cursor, get_conn_pool
 from masschange.db.constants.tablenames import CAGG_REFRESH_REQUESTS_TABLE_NAME
 from masschange.db.data import caggrefreshqueue
 from masschange.db.data.caggrefreshqueue import DatasetKey, enqueue_refresh, claim, complete, record_failure, \
     list_pending_datasets
 from masschange.db.data.caggs import merge_spans, get_level_refresh_spans, delete_caggs, \
-    get_extant_continuous_aggregates
+    get_extant_continuous_aggregates, _floor_to_bucket, _TIMESCALEDB_BUCKET_ORIGIN
 from masschange.ingest.executor import ingest
 from masschange.ingest.executor.ingest import ingest_file_to_db
 from masschange.utils.timespan import TimeSpan
@@ -256,3 +257,34 @@ class RefreshQueueTestCase(IngestTestCaseBase):
         refresher = CaggRefresher(poll_sleep_delay=timedelta(0), excluded_product_ids=[self.product.get_full_id()])
         self.assertEqual(0, refresher.process_pending())
         self.assertEqual(1, len(_pending_rows()))
+
+
+class BucketAlignmentTestCase(unittest.TestCase):
+    """Pure-logic tests: verify split boundaries are bucket-aligned for every product level."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault('OFFRED_METADATA_FILEPATH', './tests/input_data/offred/fake_fields_metadata.json')
+
+    def _assert_internal_boundaries_aligned(self, dataset, level):
+        bucket = dataset.product.get_cagg_bucket_interval(level)
+        # Force splitting by using chunk_max_row_count=1
+        spans = get_level_refresh_spans(dataset, level, [_span(0, 48)], chunk_max_row_count=1)
+        if len(spans) <= 1:
+            return  # no internal boundary to check
+        for earlier, later in zip(spans[:-1], spans[1:]):
+            self.assertEqual(earlier.end, later.begin, f'level {level}: gap between pieces')
+            # Each internal boundary must be bucket-aligned
+            aligned = _floor_to_bucket(earlier.end, bucket)
+            self.assertEqual(aligned, earlier.end,
+                             f'level {level}: boundary {earlier.end} is not aligned to bucket {bucket}')
+
+    def test_acc1a_split_boundaries_are_bucket_aligned(self):
+        dataset = DatasetFactory.create(GraceFOAcc1ADataProduct(), DatasetVersion('04'), 'C')
+        for level in dataset.product.get_available_aggregation_levels():
+            self._assert_internal_boundaries_aligned(dataset, level)
+
+    def test_offred_split_boundaries_are_bucket_aligned(self):
+        dataset = DatasetFactory.create(GraceFOOffredDataProduct(), DatasetVersion('00'), 'GF1')
+        for level in dataset.product.get_available_aggregation_levels():
+            self._assert_internal_boundaries_aligned(dataset, level)
