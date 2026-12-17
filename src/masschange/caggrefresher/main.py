@@ -27,7 +27,7 @@ import psycopg2.errors
 
 from masschange.db.conn import get_db_cursor
 from masschange.db.data.caggrefreshqueue import DatasetKey, list_pending_datasets, claim, complete, record_failure
-from masschange.db.data.caggs import refresh_dataset_windows
+from masschange.db.data.caggs import cagg_name_like_pattern, refresh_dataset_windows
 from masschange.utils.logging import configure_root_logger
 
 log = logging.getLogger()
@@ -119,11 +119,6 @@ def _is_database_unavailable(e: psycopg2.Error, conn) -> bool:
     return e.pgcode.startswith('08') or e.pgcode in _SERVER_UNAVAILABLE_SQLSTATES
 
 
-def _cagg_name_prefix(table_name: str) -> str:
-    escaped = table_name.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
-    return escaped + '\\_%'
-
-
 def describe_refresh_registrations(table_name: str) -> str:
     """
     Describe TimescaleDB's registered refresh windows for the caggs of the dataset with base table table_name, with the
@@ -138,7 +133,7 @@ def describe_refresh_registrations(table_name: str) -> str:
     """
     try:
         with get_db_cursor() as cur:
-            cur.execute(sql, {'prefix': _cagg_name_prefix(table_name)})
+            cur.execute(sql, {'prefix': cagg_name_like_pattern(table_name)})
             rows = cur.fetchall()
     except Exception as e:
         return f'(could not read refresh registrations: {e})'
@@ -175,7 +170,7 @@ def clear_stale_refresh_registrations(table_name: str) -> int:
             cur.execute("SET LOCAL lock_timeout = '10s';")
             cur.execute("LOCK TABLE _timescaledb_catalog.continuous_aggs_jobs_refresh_ranges "
                         "IN SHARE UPDATE EXCLUSIVE MODE;")
-            cur.execute(sql, {'prefix': _cagg_name_prefix(table_name)})
+            cur.execute(sql, {'prefix': cagg_name_like_pattern(table_name)})
             deleted = cur.fetchall()
     except Exception as e:
         log.error(f'Failed to clear stale cagg refresh registrations for {table_name}: {e}')

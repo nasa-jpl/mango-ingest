@@ -16,7 +16,7 @@ from masschange.db.constants.tablenames import CAGG_REFRESH_REQUESTS_TABLE_NAME
 from masschange.db.data import caggrefreshqueue
 from masschange.db.data.caggrefreshqueue import DatasetKey, enqueue_refresh, claim, complete, record_failure, \
     list_pending_datasets, BACKOFF_MAX
-from masschange.db.data.caggs import merge_spans, get_level_refresh_spans, delete_caggs, \
+from masschange.db.data.caggs import cagg_name_like_pattern, merge_spans, get_level_refresh_spans, delete_caggs, \
     get_extant_continuous_aggregates, _floor_to_bucket, _TIMESCALEDB_BUCKET_ORIGIN
 from masschange.ingest.executor import ingest
 from masschange.ingest.executor.ingest import ingest_file_to_db
@@ -39,6 +39,9 @@ def _pending_rows():
 class SpanLogicTestCase(unittest.TestCase):
     """Pure logic: no database access"""
     dataset = DatasetFactory.create(GraceFOAcc1ADataProduct(), DatasetVersion('04'), 'C')
+
+    def test_cagg_name_like_pattern_escapes_wildcards_and_separator(self):
+        self.assertEqual('a\\_b\\%c\\\\d\\_%', cagg_name_like_pattern('a_b%c\\d'))
 
     def test_merge_spans_merges_overlapping_and_adjacent(self):
         merged = merge_spans([_span(5, 6), _span(0, 1), _span(1, 2), _span(1.5, 3)])

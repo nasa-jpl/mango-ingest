@@ -23,12 +23,20 @@ _REFRESH_CHUNK_MAX_BUCKETS = 2000
 _REFRESH_CHUNK_MIN_MAX_DURATION = timedelta(days=1)
 
 
+def cagg_name_like_pattern(table_name: str) -> str:
+    """
+    Return a LIKE pattern (for use with ESCAPE '\\') matching the names of the caggs of the dataset with base table
+    table_name, i.e. table_name followed by a literal '_' and the aggregation suffix (see get_table_or_view_name).
+    """
+    escaped = table_name.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    return escaped + '\\_%'
+
+
 def get_extant_continuous_aggregates(dataset: TimeSeriesDataset) -> Set[str]:
     with get_db_cursor() as cur:
-        escaped = dataset.get_table_name().replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
         cur.execute(
             "SELECT table_name FROM information_schema.views WHERE table_name LIKE %s ESCAPE '\\'",
-            (escaped + '_%',)
+            (cagg_name_like_pattern(dataset.get_table_name()),)
         )
         return {row[0] for row in cur.fetchall()}
 
