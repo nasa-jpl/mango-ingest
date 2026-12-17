@@ -4,6 +4,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
+import psycopg2
+
 from masschange.caggrefresher.main import CaggRefresher, dataset_refresh_lock
 from masschange.dataproducts.datasetfactory import DatasetFactory
 from masschange.dataproducts.datasetversion import DatasetVersion
@@ -159,6 +161,37 @@ class RefreshQueueTestCase(IngestTestCaseBase):
 
         with mock.patch.object(caggrefreshqueue, 'BACKOFF_BASE', timedelta(0)):
             self.assertEqual([self.key], list_pending_datasets())
+
+    def test_statement_cancel_is_a_dataset_failure_and_backs_off(self):
+        """OperationalError-class failures of the refresh itself (here 57014) must back off, not retry forever"""
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(0, 1))
+
+        def cancelled_refresh(dataset, spans, cur):
+            cur.execute("SET statement_timeout = '10ms'")
+            try:
+                cur.execute('SELECT pg_sleep(1)')
+            finally:
+                cur.execute('RESET statement_timeout')
+
+        with mock.patch('masschange.caggrefresher.main.refresh_dataset_windows', side_effect=cancelled_refresh):
+            self.assertTrue(CaggRefresher(poll_sleep_delay=timedelta(0)).process_dataset(self.key))
+
+        rows = _pending_rows()
+        self.assertEqual(1, rows[0][3])
+        self.assertIn('QueryCanceled', rows[0][4])
+        self.assertEqual([], list_pending_datasets())  # in backoff
+
+    def test_connection_loss_is_raised_without_backoff(self):
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(0, 1))
+
+        lost = psycopg2.OperationalError('server closed the connection unexpectedly')
+        with mock.patch('masschange.caggrefresher.main.refresh_dataset_windows', side_effect=lost):
+            with self.assertRaises(psycopg2.OperationalError):
+                CaggRefresher(poll_sleep_delay=timedelta(0)).process_dataset(self.key)
+
+        self.assertEqual(0, _pending_rows()[0][3])
 
     def test_record_failure_only_marks_claimed_requests(self):
         with get_db_cursor() as cur:

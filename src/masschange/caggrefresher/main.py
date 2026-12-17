@@ -93,6 +93,25 @@ _REFRESH_REGISTRATIONS_CTE = """
 """
 
 
+# SQLSTATEs (beyond class 08, connection exception) meaning the server went away rather than the refresh failing
+_SERVER_UNAVAILABLE_SQLSTATES = {'57P01', '57P02', '57P03'}  # admin_shutdown, crash_shutdown, cannot_connect_now
+
+
+def _is_database_unavailable(e: psycopg2.Error, conn) -> bool:
+    """
+    Whether e means the database (or the connection to it) is unavailable, rather than that the refresh itself failed.
+    psycopg2 also raises OperationalError for resource limits (e.g. temp_file_limit, out of memory, disk full) and
+    statement cancellation, which are failures of the refresh and must back off like any other.
+    """
+    if isinstance(e, psycopg2.InterfaceError) or conn.closed:
+        return True
+    if not isinstance(e, psycopg2.OperationalError):
+        return False
+    if e.pgcode is None:
+        return True  # raised client-side, e.g. the server closed the connection unexpectedly
+    return e.pgcode.startswith('08') or e.pgcode in _SERVER_UNAVAILABLE_SQLSTATES
+
+
 def _cagg_name_prefix(table_name: str) -> str:
     escaped = table_name.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
     return escaped + '\\_%'
@@ -239,9 +258,9 @@ class CaggRefresher:
                     self.conflict_retry_after[key] = time.monotonic() + CONFLICT_RETRY_DELAY.total_seconds()
                     log.info(f'Retrying cagg refresh of {table_name} in {CONFLICT_RETRY_DELAY.total_seconds():.0f}s')
                 return False
-            except psycopg2.OperationalError:
-                raise  # database unavailable: not the dataset's fault, so retry without backoff
             except Exception as e:
+                if isinstance(e, psycopg2.Error) and _is_database_unavailable(e, lock_cur.connection):
+                    raise  # not the dataset's fault, so retry without backoff
                 log.error(f'Cagg refresh of {table_name} failed (requests up to id {max(ids)} kept for retry): {e}')
                 record_failure(key, ids, f'{e.__class__.__name__}: {e}')
                 return True
