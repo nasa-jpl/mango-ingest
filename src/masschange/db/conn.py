@@ -28,7 +28,7 @@ def _instantiate_conn_pool() -> psycopg2.pool.ThreadedConnectionPool:
         password=os.environ['TSDB_PASSWORD'],
         minconn=4,  # arbitrarily chosen for the time being
         maxconn=32,  # arbitrarily chosen for the time being
-        options="-c timescaledb.max_tuples_decompressed_per_dml_transaction=0"
+        options="-c timezone=UTC"
     )
 
 
@@ -64,7 +64,8 @@ def get_db_connection(without_db: bool = False):
         user = os.environ['TSDB_USER']
         password = os.environ['TSDB_PASSWORD']
 
-        return psycopg2.connect(database=None, user=user, password=password, host=host, port=port)
+        return psycopg2.connect(database=None, user=user, password=password, host=host, port=port,
+                                options="-c timezone=UTC")
     else:
         return _getconn_with_backoff(get_conn_pool())
 
