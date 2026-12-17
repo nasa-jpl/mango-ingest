@@ -2,7 +2,9 @@
 Continuous-aggregate refresher service.
 
 Consumes the cagg refresh request queue written by the ingest workers (see db/data/caggrefreshqueue.py), refreshing every
-aggregation level of each dataset over its requested windows, lowest level first, then deleting the requests.
+aggregation level of each dataset over its requested windows, lowest level first, then deleting the requests.  For
+products with RECOMPRESS_AFTER_RELOAD, it then recompresses the chunks those windows left partially compressed, once per
+chunk (see db/data/compression.py).
 
 The unit of work is a dataset, guarded by a per-dataset session-level advisory try-lock, so any number of replicas may
 run safely: concurrent refreshes within one cagg hierarchy are impossible, while distinct datasets refresh in parallel.
@@ -27,7 +29,8 @@ import psycopg2.errors
 
 from masschange.db.conn import get_db_cursor
 from masschange.db.data.caggrefreshqueue import DatasetKey, list_pending_datasets, claim, complete, record_failure
-from masschange.db.data.caggs import cagg_name_like_pattern, refresh_dataset_windows
+from masschange.db.data.caggs import cagg_name_like_pattern, refresh_dataset_windows, merge_spans
+from masschange.db.data.compression import recompress_reloaded_chunks
 from masschange.utils.logging import configure_root_logger
 
 log = logging.getLogger()
@@ -277,6 +280,11 @@ class CaggRefresher:
             deleted_count = complete(key, ids)
             log.info(f'refreshed caggs of {table_name} for {deleted_count} request(s) '
                      f'in {time.perf_counter() - start:.1f}s')
+
+            if dataset.product.RECOMPRESS_AFTER_RELOAD:
+                # Once per chunk over all the claimed windows, rather than once per reloaded file.  Still under the
+                # dataset lock, so no other refresher recompresses the same chunks meanwhile.  Best-effort.
+                recompress_reloaded_chunks(table_name, merge_spans(spans))
             return True
 
 

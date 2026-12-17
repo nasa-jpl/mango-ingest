@@ -211,64 +211,6 @@ def _reject_out_of_range_timestamps(df: pd.DataFrame, product: DataProduct, src_
     return df
 
 
-# Longest wait for a lock by each post-reload maintenance step, after which the step is skipped with a warning
-_RECOMPRESS_LOCK_TIMEOUT = '30s'
-
-
-def _select_partially_compressed_chunks(table_name: str, span: TimeSpan) -> List[tuple]:
-    """Return (schema, name) of table_name's partially-compressed chunks (status & 8) overlapping span."""
-    with get_db_cursor() as cur:
-        cur.execute("""
-            SELECT i.chunk_schema, i.chunk_name
-            FROM timescaledb_information.chunks i
-            JOIN _timescaledb_catalog.chunk c
-              ON c.relid = format('%%I.%%I', i.chunk_schema, i.chunk_name)::regclass
-            WHERE i.hypertable_schema = 'public'
-              AND i.hypertable_name   = %(table_name)s
-              AND i.range_start       <  %(to_dt)s
-              AND i.range_end         >  %(from_dt)s
-              AND c.status & 8 != 0
-        """, {'table_name': table_name, 'from_dt': span.begin, 'to_dt': span.end})
-        chunks = cur.fetchall()
-    return chunks
-
-
-def _recompress_chunks_after_reload(table_name: str, span: TimeSpan) -> None:
-    """
-    After a reload into compressed chunks, recompress partially-compressed chunks and reclaim row-store space.
-    Only partially-compressed chunks (status & 8) need work; fully-compressed ones are untouched.
-    compress_chunk moves reinserted rows back into the columnstore; VACUUM + REINDEX then reclaim
-    the heap and index bloat left behind by the reload.
-    Best-effort: runs after the reload has committed, so never raises.
-    """
-    try:
-        chunks = _select_partially_compressed_chunks(table_name, span)
-    except Exception as e:
-        # The reload has already committed: failing here would report a successful ingest as failed
-        log.warning(f'Post-reload recompression of {table_name} skipped: could not select chunks: {e}')
-        return
-
-    for schema, name in chunks:
-        ch = f'{schema}.{name}'
-        log.info(f'Recompressing {ch} after reload into compressed chunk')
-        try:
-            with get_db_cursor() as cur:
-                cur.execute(f"SET LOCAL lock_timeout = '{_RECOMPRESS_LOCK_TIMEOUT}'")
-                cur.execute('SELECT compress_chunk(%s, if_not_compressed => true)', (ch,))
-            # VACUUM and REINDEX cannot run in a transaction block, so SET LOCAL is unavailable: set lock_timeout for
-            # the session and reset it before the connection returns to the pool.  Without it, a REINDEX queued behind
-            # another worker's reload of this chunk would block every later writer and index reader of it.
-            with get_db_cursor(autocommit=True) as cur:
-                cur.execute(f"SET lock_timeout = '{_RECOMPRESS_LOCK_TIMEOUT}'")
-                try:
-                    cur.execute(f'VACUUM {schema}.{name}')
-                    cur.execute(f'REINDEX TABLE {schema}.{name}')
-                finally:
-                    cur.execute('RESET lock_timeout')
-        except Exception as e:
-            log.warning(f'Post-reload recompression of {ch} failed: {e}')
-
-
 def ingest_df(df: pd.DataFrame, table_name: str, cur=None) -> None:
     """
     Bulk-load df into table_name via COPY. If cur is provided, the load joins (and is committed by) the caller's
@@ -338,7 +280,8 @@ def ingest_file_to_db(product: DataProduct, src_filepath: Union[str, Path]):
 
     # Delete the data being replaced, load the new data and request a cagg refresh in a single transaction, so that a
     # failed load neither loses the old data nor leaves the caggs unaware of a change.  The caggs themselves are
-    # refreshed asynchronously by the cagg refresher service.
+    # refreshed asynchronously by the cagg refresher service, which also recompresses chunks left partially compressed
+    # by the reload, for products with RECOMPRESS_AFTER_RELOAD (see db/data/compression.py).
     with get_db_cursor() as cur:
         # Lift the per-transaction decompression limit so that a reload into a compressed chunk does not
         # fail mid-delete.  SET LOCAL ensures the setting is scoped to this transaction and does not leak
@@ -349,9 +292,6 @@ def ingest_file_to_db(product: DataProduct, src_filepath: Union[str, Path]):
         changed_span = data_temporal_span.union(deletion_span, allow_disconnected_spans=True)
         if dataset.is_time_series_dataset():
             enqueue_refresh(cur, dataset, changed_span)
-
-    if product.RECOMPRESS_AFTER_RELOAD:
-        _recompress_chunks_after_reload(table_name, changed_span)
 
     update_metadata(dataset, data_span=data_temporal_span, channel_ids=channel_ids)
 

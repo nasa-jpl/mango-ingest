@@ -38,7 +38,8 @@ class DataProduct(ABC):
     # that corrupt cagg invalidation ranges.  Other products may have legitimate pre-launch rows.
     REJECT_OUT_OF_RANGE_TIMESTAMPS: bool = False
 
-    # Recompress partially-compressed chunks after a reload (DELETE + COPY into compressed hypertable).
+    # Have the cagg refresher recompress chunks left partially compressed by a reload (DELETE + COPY into a compressed
+    # hypertable), once per chunk over the windows it refreshes (see db/data/compression.py).
     # Only needed for products that use columnstore compression.
     RECOMPRESS_AFTER_RELOAD: bool = False
 
