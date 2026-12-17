@@ -125,6 +125,8 @@ def get_level_refresh_spans(dataset: TimeSeriesDataset, aggregation_level: int, 
         estimated_row_count = span.duration / input_interval
         chunk_count = max(1, math.ceil(estimated_row_count / chunk_max_row_count),
                           math.ceil(span.duration / max_chunk_duration))
+        # Internal boundaries are bucket-aligned, so a span cannot be split into more pieces than it has buckets
+        chunk_count = min(chunk_count, max(1, math.floor(span.duration / bucket_interval)))
         chunk_duration = span.duration / chunk_count
         chunk_begin = span.begin
         for i in range(chunk_count):
