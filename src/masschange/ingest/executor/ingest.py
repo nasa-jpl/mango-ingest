@@ -211,6 +211,10 @@ def _reject_out_of_range_timestamps(df: pd.DataFrame, product: DataProduct, src_
     return df
 
 
+# Longest wait for a lock by each post-reload maintenance step, after which the step is skipped with a warning
+_RECOMPRESS_LOCK_TIMEOUT = '30s'
+
+
 def _select_partially_compressed_chunks(table_name: str, span: TimeSpan) -> List[tuple]:
     """Return (schema, name) of table_name's partially-compressed chunks (status & 8) overlapping span."""
     with get_db_cursor() as cur:
@@ -249,11 +253,18 @@ def _recompress_chunks_after_reload(table_name: str, span: TimeSpan) -> None:
         log.info(f'Recompressing {ch} after reload into compressed chunk')
         try:
             with get_db_cursor() as cur:
-                cur.execute("SET LOCAL lock_timeout = '30s'")
+                cur.execute(f"SET LOCAL lock_timeout = '{_RECOMPRESS_LOCK_TIMEOUT}'")
                 cur.execute('SELECT compress_chunk(%s, if_not_compressed => true)', (ch,))
+            # VACUUM and REINDEX cannot run in a transaction block, so SET LOCAL is unavailable: set lock_timeout for
+            # the session and reset it before the connection returns to the pool.  Without it, a REINDEX queued behind
+            # another worker's reload of this chunk would block every later writer and index reader of it.
             with get_db_cursor(autocommit=True) as cur:
-                cur.execute(f'VACUUM {schema}.{name}')
-                cur.execute(f'REINDEX TABLE {schema}.{name}')
+                cur.execute(f"SET lock_timeout = '{_RECOMPRESS_LOCK_TIMEOUT}'")
+                try:
+                    cur.execute(f'VACUUM {schema}.{name}')
+                    cur.execute(f'REINDEX TABLE {schema}.{name}')
+                finally:
+                    cur.execute('RESET lock_timeout')
         except Exception as e:
             log.warning(f'Post-reload recompression of {ch} failed: {e}')
 
