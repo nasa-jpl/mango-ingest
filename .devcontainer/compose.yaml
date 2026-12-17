@@ -1,0 +1,45 @@
+# Devcontainer plus a sidecar TimescaleDB matching production, for running the test suite from inside the devcontainer.
+# The database is disposable: its data lives in the container and is discarded when the container is removed.
+name: mango-ingest-devcontainer
+
+services:
+  devcontainer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        TZ: ${TZ:-America/Los_Angeles}
+        CLAUDE_CODE_VERSION: latest
+        GIT_DELTA_VERSION: 0.18.2
+        ZSH_IN_DOCKER_VERSION: 1.2.0
+    command: sleep infinity
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - ..:/workspace:cached
+      - commandhistory:/commandhistory
+      - claude-config:/home/node/.claude
+    depends_on:
+      tsdb:
+        condition: service_healthy
+
+  tsdb:
+    # Same image as production (compose.yaml, mango-db)
+    image: timescale/timescaledb-ha:pg16.16-ts2.31.2
+    environment:
+      POSTGRES_PASSWORD: password
+      TZ: UTC
+    # timezone=UTC: ingest COPYs naive timestamps that are UTC, and the cagg refresh tests fail under any other zone.
+    # max_locks_per_transaction matches production.
+    command: ["postgres", "-c", "timezone=UTC", "-c", "max_locks_per_transaction=1024"]
+    shm_size: 1gb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -h localhost"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  commandhistory:
+  claude-config:

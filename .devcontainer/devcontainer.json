@@ -1,0 +1,59 @@
+{
+  "name": "Claude Code Sandbox",
+  // The devcontainer and its sidecar TimescaleDB ("tsdb") are defined in compose.yaml
+  "dockerComposeFile": "compose.yaml",
+  "service": "devcontainer",
+  "runServices": ["devcontainer", "tsdb"],
+  "shutdownAction": "stopCompose",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "anthropic.claude-code",
+        "dbaeumer.vscode-eslint",
+        "esbenp.prettier-vscode",
+        "eamodio.gitlens"
+      ],
+      "settings": {
+        "editor.formatOnSave": true,
+        "editor.defaultFormatter": "esbenp.prettier-vscode",
+        "editor.codeActionsOnSave": {
+          "source.fixAll.eslint": "explicit"
+        },
+        "terminal.integrated.defaultProfile.linux": "zsh",
+        "terminal.integrated.profiles.linux": {
+          "bash": {
+            "path": "bash",
+            "icon": "terminal-bash"
+          },
+          "zsh": {
+            "path": "zsh"
+          }
+        }
+      }
+    }
+  },
+  "remoteUser": "node",
+  "containerEnv": {
+    "NODE_OPTIONS": "--max-old-space-size=4096",
+    "CLAUDE_CONFIG_DIR": "/home/node/.claude",
+    "POWERLEVEL9K_DISABLE_GITSTATUS": "true",
+    // mango-ingest code and tests (src/masschange/db/conn.py)
+    "TSDB_HOST": "tsdb",
+    "TSDB_PORT": "5432",
+    "TSDB_USER": "postgres",
+    "TSDB_PASSWORD": "password",
+    "TSDB_DATABASE": "masschange",
+    "OFFRED_METADATA_FILEPATH": "/workspace/tests/input_data/offred/fake_fields_metadata.json",
+    "PYTHONPATH": "/workspace/src:/workspace",
+    // psql / libpq defaults; PGTZ pins the session time zone to UTC
+    "PGHOST": "tsdb",
+    "PGPORT": "5432",
+    "PGUSER": "postgres",
+    "PGPASSWORD": "password",
+    "PGDATABASE": "postgres",
+    "PGTZ": "UTC"
+  },
+  "workspaceFolder": "/workspace",
+  "postStartCommand": "sudo /usr/local/bin/init-firewall.sh",
+  "waitFor": "postStartCommand"
+}
