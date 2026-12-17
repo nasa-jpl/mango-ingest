@@ -225,6 +225,14 @@ class RefreshQueueTestCase(IngestTestCaseBase):
         self.assertEqual(3, refresh.call_count)  # [0,4), [4,8), [8,10)
         self.assertEqual([], _pending_rows())
 
+    def test_one_shot_run_raises_rather_than_retrying_forever(self):
+        refresher = CaggRefresher(poll_sleep_delay=timedelta(0))
+        with mock.patch('masschange.caggrefresher.main.list_pending_datasets', side_effect=RuntimeError('boom')), \
+                mock.patch('masschange.caggrefresher.main.time.sleep') as sleep:
+            with self.assertRaises(RuntimeError):
+                refresher.run(loop_forever=False)
+        sleep.assert_not_called()
+
     def test_record_failure_only_marks_claimed_requests(self):
         with get_db_cursor() as cur:
             enqueue_refresh(cur, self.dataset, _span(0, 1))

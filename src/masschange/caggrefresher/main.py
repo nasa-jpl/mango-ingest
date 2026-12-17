@@ -202,12 +202,13 @@ class CaggRefresher:
         while True:
             try:
                 processed_count = self.process_pending()
-            except psycopg2.OperationalError as e:
-                log.warning(f'Database unavailable, retrying in {self.db_error_sleep_delay.total_seconds():.0f}s: {e}')
-                time.sleep(self.db_error_sleep_delay.total_seconds())
-                continue
             except Exception as e:
-                log.error(f'Unexpected error in process_pending(), retrying in {self.db_error_sleep_delay.total_seconds():.0f}s: {e}')
+                if not loop_forever:
+                    raise  # a one-shot run must end, so it fails rather than retrying
+                if isinstance(e, psycopg2.OperationalError):
+                    log.warning(f'Database unavailable, retrying in {self.db_error_sleep_delay.total_seconds():.0f}s: {e}')
+                else:
+                    log.error(f'Unexpected error in process_pending(), retrying in {self.db_error_sleep_delay.total_seconds():.0f}s: {e}')
                 time.sleep(self.db_error_sleep_delay.total_seconds())
                 continue
 
