@@ -193,6 +193,38 @@ class RefreshQueueTestCase(IngestTestCaseBase):
 
         self.assertEqual(0, _pending_rows()[0][3])
 
+    def test_bounded_claim_takes_oldest_requests_within_span_budget(self):
+        with get_db_cursor() as cur:
+            for begin in (0, 2, 4):
+                enqueue_refresh(cur, self.dataset, _span(begin, begin + 1))
+        ids, spans = claim(self.key, max_span=timedelta(hours=2))
+        self.assertEqual([_span(0, 1), _span(2, 3)], spans)
+        ids, spans = claim(self.key, max_count=1)
+        self.assertEqual([_span(0, 1)], spans)
+        self.assertEqual(3, len(_pending_rows()))
+
+    def test_bounded_claim_splits_oversized_request(self):
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(0, 10))
+        ids, spans = claim(self.key, max_span=timedelta(hours=4))
+        self.assertEqual([_span(0, 4)], spans)
+        self.assertEqual(1, complete(self.key, ids))
+
+        remaining = _pending_rows()
+        self.assertEqual(1, len(remaining))
+        self.assertEqual(_span(4, 10), TimeSpan(begin=remaining[0][1], end=remaining[0][2]))
+
+    def test_refresher_bounds_work_per_dataset_per_pass(self):
+        with get_db_cursor() as cur:
+            enqueue_refresh(cur, self.dataset, _span(0, 10))
+        refresher = CaggRefresher(poll_sleep_delay=timedelta(0), max_span_per_pass=timedelta(hours=4))
+        with mock.patch('masschange.caggrefresher.main.refresh_dataset_windows') as refresh:
+            self.assertEqual(1, refresher.process_pending())
+            self.assertEqual([_span(0, 4)], refresh.call_args.args[1])
+            refresher.run(loop_forever=False)
+        self.assertEqual(3, refresh.call_count)  # [0,4), [4,8), [8,10)
+        self.assertEqual([], _pending_rows())
+
     def test_record_failure_only_marks_claimed_requests(self):
         with get_db_cursor() as cur:
             enqueue_refresh(cur, self.dataset, _span(0, 1))

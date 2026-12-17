@@ -97,9 +97,14 @@ def list_pending_datasets() -> List[DatasetKey]:
         return [DatasetKey(*row) for row in cur.fetchall()]
 
 
-def claim(key: DatasetKey) -> Tuple[List[int], List[TimeSpan]]:
+def claim(key: DatasetKey, max_span: Optional[timedelta] = None,
+          max_count: Optional[int] = None) -> Tuple[List[int], List[TimeSpan]]:
     """
-    Return the ids and spans of all pending requests for the dataset.
+    Return the ids and spans of the dataset's oldest pending requests: all of them by default, or, with max_span and/or
+    max_count, as many as fit within that total span duration and count, so that one dataset's backlog cannot
+    monopolise a refresher.  At least one request is always returned; if the oldest request alone exceeds max_span, it
+    is first split in the table into a leading part of max_span, which is returned, and the remainder, which stays
+    pending (with the same requested_at and backoff state).
     Requests are not removed: pass the returned ids to complete() once every level has been refreshed, so that
     requests survive a crash mid-cascade and requests arriving meanwhile are kept for the next pass.
     Returns ([], []) if nothing is pending.
@@ -109,18 +114,51 @@ def claim(key: DatasetKey) -> Tuple[List[int], List[TimeSpan]]:
 
     Exclusivity between refreshers is provided by the per-dataset advisory lock held by the caller, not by row locks.
     """
-    sql = f"""
+    select_sql = f"""
         SELECT id, span_begin, span_end
         FROM {CAGG_REFRESH_REQUESTS_TABLE_NAME}
         WHERE {_DATASET_CONDITION}
         ORDER BY id
+        LIMIT %(max_count)s
     """
+    split_sql = f"""
+        WITH head AS (
+            UPDATE {CAGG_REFRESH_REQUESTS_TABLE_NAME}
+            SET span_end = %(cut)s
+            WHERE id = %(id)s
+            RETURNING *
+        )
+        INSERT INTO {CAGG_REFRESH_REQUESTS_TABLE_NAME}
+            (product_id_str, version, instrument_id, span_begin, span_end, requested_at, attempts, last_attempt_at,
+             last_error)
+        SELECT product_id_str, version, instrument_id, %(cut)s, %(end)s, requested_at, attempts, last_attempt_at,
+               last_error
+        FROM head
+    """
+    params = key.as_params()
+    params['max_count'] = max_count  # LIMIT NULL is no limit
     with get_db_cursor() as cur:
-        cur.execute(sql, key.as_params())
+        cur.execute(select_sql, params)
         rows = cur.fetchall()
+        if len(rows) == 0:
+            return [], []
 
-    if len(rows) == 0:
-        return [], []
+        if max_span is not None:
+            taken = []
+            total_span = timedelta(0)
+            for row in rows:
+                total_span += row[2] - row[1]
+                if taken and total_span > max_span:
+                    break
+                taken.append(row)
+            rows = taken
+
+            first_id, first_begin, first_end = rows[0]
+            if first_end - first_begin > max_span:
+                cut = first_begin + max_span
+                cur.execute(split_sql, {'id': first_id, 'cut': cut, 'end': first_end})
+                log.info(f'split cagg refresh request {first_id} of {key} at {cut}, leaving [{cut}, {first_end}] pending')
+                rows = [(first_id, first_begin, cut)]
 
     ids = [row[0] for row in rows]
     spans = [TimeSpan(begin=row[1], end=row[2]) for row in rows]

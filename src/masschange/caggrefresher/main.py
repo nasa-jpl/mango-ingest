@@ -44,6 +44,13 @@ CLIENT_CONNECTION_CHECK_INTERVAL = '10s'
 # Pause before retrying a dataset whose refresh conflicted with another refresh
 CONFLICT_RETRY_DELAY = timedelta(seconds=30)
 
+# Most work one dataset is given per pass, as a total span of requested base-table windows and a request count.  Each
+# pass visits every pending dataset, so this bounds how long one dataset's backlog (e.g. OFFRED catch-up, or the
+# full-span request made when caggs are regenerated) can hold back the others, and how much work a crash or restart
+# mid-cascade throws away.
+DEFAULT_MAX_SPAN_PER_PASS = timedelta(hours=6)
+DEFAULT_MAX_REQUESTS_PER_PASS = 1000
+
 
 @contextmanager
 def dataset_refresh_lock(table_name: str) -> Iterator[Tuple[bool, object]]:
@@ -180,8 +187,12 @@ def clear_stale_refresh_registrations(table_name: str) -> int:
 
 
 class CaggRefresher:
-    def __init__(self, poll_sleep_delay: timedelta, excluded_product_ids: Collection[str] = ()):
+    def __init__(self, poll_sleep_delay: timedelta, excluded_product_ids: Collection[str] = (),
+                 max_span_per_pass: timedelta = DEFAULT_MAX_SPAN_PER_PASS,
+                 max_requests_per_pass: int = DEFAULT_MAX_REQUESTS_PER_PASS):
         self.poll_sleep_delay = poll_sleep_delay
+        self.max_span_per_pass = max_span_per_pass
+        self.max_requests_per_pass = max_requests_per_pass
         self.db_error_sleep_delay = timedelta(seconds=60)
         self.excluded_product_ids = set(excluded_product_ids)
         # monotonic time before which a dataset whose refresh conflicted is not retried
@@ -220,7 +231,8 @@ class CaggRefresher:
 
     def process_dataset(self, key: DatasetKey) -> bool:
         """
-        Refresh all caggs of one dataset over its pending windows, then delete the requests.
+        Refresh all caggs of one dataset over its oldest pending windows, up to the per-pass limits, then delete those
+        requests.
         Returns False if the dataset was skipped because another refresher holds it, or its refresh conflicted with
         another refresh (it is then retried after CONFLICT_RETRY_DELAY).
         """
@@ -240,7 +252,7 @@ class CaggRefresher:
                 log.debug(f'cagg refresh of {table_name} is held by another refresher - skipping')
                 return False
 
-            ids, spans = claim(key)
+            ids, spans = claim(key, max_span=self.max_span_per_pass, max_count=self.max_requests_per_pass)
             if not ids:
                 return True
 
@@ -290,5 +302,7 @@ if __name__ == '__main__':
     refresher = CaggRefresher(
         poll_sleep_delay=timedelta(seconds=float(os.environ.get('CAGG_REFRESH_POLL_SECONDS', '5'))),
         excluded_product_ids=_parse_excluded_product_ids(os.environ.get('CAGG_REFRESH_EXCLUDE_PRODUCTS', '')),
+        max_span_per_pass=timedelta(hours=float(os.environ.get('CAGG_REFRESH_MAX_SPAN_HOURS_PER_PASS')
+                                                or DEFAULT_MAX_SPAN_PER_PASS.total_seconds() / 3600)),
     )
     refresher.run(loop_forever=args.loop_forever)
