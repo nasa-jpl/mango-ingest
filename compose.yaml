@@ -4,6 +4,8 @@ version: '3'
 #  simultaneous offred ingestion processes, which have exceptionally-high memory requirements
 #  these workers use a common base configuration and are differentiated by an environment variable that controls whether
 #  they will pick up offred ingestion tasks or not
+# workers only load data: each load records a cagg refresh request in the same transaction, and the caggs are refreshed
+#  asynchronously by mango-cagg-refresher
 x-mango-ingest-worker-common-env: &mango-ingest-worker-common-env
   DATA_ROOT: /data
   SOURCE_DATA_ROOT_SUBPATH: ${SOURCE_DATA_ROOT_SUBPATH}
@@ -114,6 +116,28 @@ services:
     environment:
       <<: *mango-ingest-worker-common-env
       MAY_INGEST_OFFRED: 1
+  mango-cagg-refresher:
+    build: .
+    depends_on:
+      mango-db:
+        condition: service_healthy
+      mango-ensure:
+        condition: service_completed_successfully
+    networks:
+      - mango-backend
+    restart: 'unless-stopped'
+    environment:
+      - TSDB_HOST
+      - TSDB_PORT
+      - TSDB_PASSWORD=${DB_PASSWORD}
+      - CAGG_REFRESH_EXCLUDE_PRODUCTS
+      - CAGG_REFRESH_MAX_SPAN_HOURS_PER_PASS
+    deploy:
+      mode: replicated
+      # safe to increase: refreshes are serialised per-dataset by advisory lock, and distinct datasets refresh in parallel
+      replicas: 1
+    user: root
+    command: python /app/masschange/src/masschange/caggrefresher/main.py --loop
   mango-ensure:
     build: .
     depends_on:
