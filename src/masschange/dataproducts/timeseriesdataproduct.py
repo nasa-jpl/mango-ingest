@@ -111,6 +111,7 @@ class TimeSeriesDataProduct(DataProduct):
         """Return the full-resolution data interval, plus any data aggregate intervals"""
         return [cls.time_series_interval] + list(cls._generate_cagg_bucket_intervals())
 
+    @classmethod
     def get_cagg_bucket_interval(cls, aggregation_level: int) -> Union[timedelta, None]:
         if aggregation_level > cls.get_required_aggregation_level_count():
             raise ValueError(f'Aggregation level {aggregation_level} is too high for {cls.__name__} (max is {cls.get_required_aggregation_level_count()})')

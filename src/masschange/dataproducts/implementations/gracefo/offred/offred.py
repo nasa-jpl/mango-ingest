@@ -24,6 +24,7 @@ class GraceFOOffredDataProduct(TimeSeriesDataProduct):
     # testing hypothesis that aligned_bucket_span < time_series_interval is causing performance issues
     # aligned_bucket_span = timedelta(minutes=10)
 
+    @classmethod
     def get_chunk_time_interval(cls) -> timedelta:
         return timedelta(hours=3)
 

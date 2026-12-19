@@ -1,3 +1,4 @@
+import os
 import unittest
 
 from masschange.dataproducts.utils import get_dataproduct_classes
@@ -28,6 +29,18 @@ class TestTimeSeriesDatasetImplementations(unittest.TestCase):
                     self.assertIsNotNone(implementation.time_series_interval)
             except AttributeError as err:
                 raise NotImplementedError(str(err))
+
+    def test_class_level_methods_are_callable_on_the_class(self):
+        # methods taking cls must be classmethods: callable on the product class, not only on an instance
+        os.environ.setdefault('OFFRED_METADATA_FILEPATH', './tests/input_data/offred/fake_fields_metadata.json')
+        for implementation in get_dataproduct_classes():
+            if not implementation.is_time_series_dataproduct():
+                continue
+            with self.subTest(product=implementation.__name__):
+                self.assertEqual(implementation().get_chunk_time_interval(), implementation.get_chunk_time_interval())
+                for level in implementation.get_available_aggregation_levels():
+                    self.assertEqual(implementation().get_cagg_bucket_interval(level),
+                                     implementation.get_cagg_bucket_interval(level))
 
     def test_mandatory_filename_regex_capture_groups(self):
         dataset_implementations = get_dataproduct_classes()
