@@ -179,6 +179,38 @@ def delete_overlapping_data_by_source_fname(dataset: Dataset, source_file_name: 
         cur.execute(sql, {'from_dt': limit_to_temporal_span.begin, 'to_dt': limit_to_temporal_span.end})
         log.debug(f'purged data from {table_name} for source file name {source_file_name}')
 
+_MAX_FUTURE_DELTA = timedelta(days=1)
+
+
+def _reject_out_of_range_timestamps(df: pd.DataFrame, product: DataProduct, src_filepath: str) -> pd.DataFrame:
+    """
+    Drop rows whose timestamp predates the mission launch or is more than one day in the future.
+    GPS-epoch decoding errors (1980-01-06) produce timestamps that corrupt cagg invalidation ranges:
+    a single such row forces the next f5l01 refresh to recompute everything from 1980 to the file's
+    real time, and the padded DELETE window never reaches those rows, so each reload duplicates them.
+    """
+    ts_col = product.TIMESTAMP_COLUMN_NAME
+    launch_date = getattr(getattr(product, 'mission', None), 'launch_date', None)
+    # DataFrame timestamps are tz-naive (UTC); compare with tz-naive bounds.
+    upper_bound = datetime.now(timezone.utc).replace(tzinfo=None) + _MAX_FUTURE_DELTA
+    launch_naive = launch_date.replace(tzinfo=None) if launch_date is not None else None
+
+    mask = df[ts_col] <= upper_bound
+    if launch_naive is not None:
+        mask &= df[ts_col] >= launch_naive
+
+    rejected = int((~mask).sum())
+    if rejected > 0:
+        log.warning(f'Rejected {rejected} row(s) with out-of-range timestamps from {os.path.basename(src_filepath)}')
+        df = df[mask]
+
+    if len(df) == 0:
+        raise EmptyProductException(
+            f'All {rejected} rows in {os.path.basename(src_filepath)} had out-of-range timestamps.')
+
+    return df
+
+
 def _recompress_offred_chunks(table_name: str, span: TimeSpan) -> None:
     """
     After a reload into compressed OFFRED chunks, recompress and reclaim row-store space.
@@ -264,6 +296,8 @@ def ingest_file_to_db(product: DataProduct, src_filepath: Union[str, Path]):
 
     filters = get_data_filters(dataset)
     pd_df: pd.DataFrame = reader.load_data_from_file(src_filepath, filters=filters)
+    if product.REJECT_OUT_OF_RANGE_TIMESTAMPS:
+        pd_df = _reject_out_of_range_timestamps(pd_df, product, src_filepath)
 
     data_temporal_span = TimeSpan(begin=min(pd_df[product.TIMESTAMP_COLUMN_NAME]).replace(tzinfo=timezone.utc),
                                   end=max(pd_df[product.TIMESTAMP_COLUMN_NAME]).replace(tzinfo=timezone.utc))
@@ -279,6 +313,10 @@ def ingest_file_to_db(product: DataProduct, src_filepath: Union[str, Path]):
     # failed load neither loses the old data nor leaves the caggs unaware of a change.  The caggs themselves are
     # refreshed asynchronously by the cagg refresher service.
     with get_db_cursor() as cur:
+        # Lift the per-transaction decompression limit so that a reload into a compressed chunk does not
+        # fail mid-delete.  SET LOCAL ensures the setting is scoped to this transaction and does not leak
+        # back into the connection pool.
+        cur.execute("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0")
         deletion_span = delete_overlapping_data(dataset, data_temporal_span, src_filepath, cur=cur)
         ingest_df(pd_df, table_name, cur=cur)
         if dataset.is_time_series_dataset():

@@ -14,6 +14,7 @@ class GraceFOOffredDataProduct(TimeSeriesDataProduct):
 
     mission = Missions.GraceFO
     id_suffix = 'OFFRED'
+    REJECT_OUT_OF_RANGE_TIMESTAMPS = True
     instrument_ids = {'GF1', 'GF2'}
     # TODO: frequency is different per type of data. Need to figure out optimal common frequency
     time_series_interval = timedelta(seconds=10)
