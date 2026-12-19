@@ -28,7 +28,7 @@ def _instantiate_conn_pool() -> psycopg2.pool.ThreadedConnectionPool:
         password=os.environ['TSDB_PASSWORD'],
         minconn=4,  # arbitrarily chosen for the time being
         maxconn=32,  # arbitrarily chosen for the time being
-        options="-c timescaledb.max_tuples_decompressed_per_dml_transaction=0 -c timezone=UTC"
+        options="-c timezone=UTC"
     )
 
 
