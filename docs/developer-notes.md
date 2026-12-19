@@ -149,7 +149,7 @@ levels needs months of data, and the tests would take hours (see the next point)
 
 ## 2. Bugs fixed outside the original scope of the `offred-performance-optimisations` overhaul
 
-The pre-deployment fixes were scoped by `offred-predeploy-punchlist.md` (items 1–14). The fixes below were found and
+The pre-deployment fixes were scoped by `pending-work/offred-predeploy-punchlist.md` (items 1–14). The fixes below were found and
 made along the way. They are listed here because they change behaviour that the punchlist does not mention.
 
 ### Cagg refresher
@@ -203,6 +203,14 @@ Tracked in `pending-work/offred-source-file-id-bug.md` rather than in the punchl
   `(table, file id)`. Two loads of the same file can no longer interleave.
 - **Historical rows keep the old ids** until the migration in `pending-work/deferred-fixes-plan.md` (item 1). Until
   then, reloading a historically-ingested OFFRED file duplicates its rows.
+
+### Product definitions (`57456cf`)
+
+- `TimeSeriesDataProduct.get_cagg_bucket_interval()` and the OFFRED override of `get_chunk_time_interval()` took `cls`
+  but lacked `@classmethod`. They worked only when called on a product instance (as all current callers do) and raised
+  `TypeError` when called on the class. The OFFRED override also replaced a classmethod in the base class with a plain
+  method. Both are now classmethods, and `test_class_level_methods_are_callable_on_the_class` calls both on every
+  time-series product class.
 
 ### Test suite
 
