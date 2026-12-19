@@ -164,6 +164,37 @@ def delete_overlapping_data_by_source_fname(dataset: Dataset, source_file_name: 
         cur.execute(sql, {'from_dt': limit_to_temporal_span.begin, 'to_dt': limit_to_temporal_span.end})
         log.debug(f'purged data from {table_name} for source file name {source_file_name}')
 
+def _recompress_offred_chunks(table_name: str, span: TimeSpan) -> None:
+    """
+    After a reload into compressed OFFRED chunks, recompress and reclaim row-store space.
+    compress_chunk moves reinserted rows back into the columnstore; VACUUM + REINDEX then
+    reclaim the heap and index bloat left behind by the reload.
+    """
+    with get_db_cursor() as cur:
+        cur.execute("""
+            SELECT chunk_schema, chunk_name
+            FROM timescaledb_information.chunks
+            WHERE hypertable_schema = 'public'
+              AND hypertable_name   = %(table_name)s
+              AND range_start       <= %(to_dt)s
+              AND range_end         >= %(from_dt)s
+              AND is_compressed     = true
+        """, {'table_name': table_name, 'from_dt': span.begin, 'to_dt': span.end})
+        chunks = [(row[0], row[1]) for row in cur.fetchall()]
+
+    for schema, name in chunks:
+        ch = f'{schema}.{name}'
+        log.info(f'Recompressing {ch} after reload into compressed chunk')
+        try:
+            with get_db_cursor() as cur:
+                cur.execute('SELECT compress_chunk(%s, if_not_compressed => true)', (ch,))
+            with get_db_cursor(autocommit=True) as cur:
+                cur.execute(f'VACUUM {schema}.{name}')
+                cur.execute(f'REINDEX TABLE {schema}.{name}')
+        except Exception as e:
+            log.warning(f'Post-reload recompression of {ch} failed: {e}')
+
+
 def ingest_df(df: pd.DataFrame, table_name: str) -> None:
     """
     see: https://naysan.ca/2020/05/09/pandas-to-postgresql-using-psycopg2-bulk-insert-performance-benchmark/
@@ -242,6 +273,9 @@ def ingest_file_to_db(product: DataProduct, src_filepath: Union[str, Path]):
     delete_overlapping_data(dataset, data_temporal_span, os.path.basename(src_filepath))
 
     ingest_df(pd_df, table_name)
+
+    if "OFFRED" in product.get_full_id():
+        _recompress_offred_chunks(table_name, data_temporal_span)
 
     # special case for OFFRED: execute only if offred_resolve_do_aggregation is True
     if "OFFRED" in product.get_full_id():

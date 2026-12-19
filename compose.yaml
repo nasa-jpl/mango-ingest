@@ -58,7 +58,9 @@ services:
     command: /app/masschange/start_api.sh
   mango-db:
     user: "${MANGO_UID}:${MANGO_GID}"
-    image: 'timescale/timescaledb-ha:pg16'
+    image: 'timescale/timescaledb-ha:pg16.16-ts2.31.2'
+    shm_size: '2gb'
+    stop_grace_period: '10m'
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U postgres" ]
       interval: 1s
