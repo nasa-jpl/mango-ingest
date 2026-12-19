@@ -39,6 +39,12 @@ def ensure_dataset_table_exists(dataset: Dataset) -> None:
             cur.execute(f"""select set_chunk_time_interval('{table_name}', interval '{chunk_time_interval_hours} hours');""")
             log.info(f'Set hypertable "{table_name}" chunk_time_interval to {chunk_time_interval_hours}hrs')
 
+        post_sql = dataset.product.get_post_hypertable_sql(table_name)
+        if post_sql:
+            with get_db_cursor() as cur:
+                cur.execute(post_sql)
+            log.info(f'Applied post-hypertable configuration for "{table_name}"')
+
 
 def ensure_dataset_caggs_exist(dataset: TimeSeriesDataset) -> None:
     """

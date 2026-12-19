@@ -7,6 +7,7 @@ from typing import Set, Type, Dict, Collection, Union, Mapping
 
 import psycopg2
 
+from masschange.ingest.overwritebehaviours import ReaderOverwriteBehavior
 from masschange.missions import Mission, Missions
 from masschange.dataproducts.dataproductfield import DataProductField, \
     TimeSeriesDataProductTimestampField, TimeSeriesDataProductLocationLookupField
@@ -201,6 +202,22 @@ class DataProduct(ABC):
         Must be defined in every subclass.
         """
         pass
+
+    @classmethod
+    def get_index_sql(cls, table_name: str) -> str:
+        """Return SQL to create indexes for this dataset's table. Override in subclasses for non-default indexes."""
+        indexable = [f.name for f in cls.get_available_fields() if f.is_channel_id_column]
+        if cls.get_reader().OVERWRITE_BEHAVIOR is ReaderOverwriteBehavior.OVERWRITE_ROWS_WITH_MATCHING_SRC_FNAME:
+            indexable.append(cls.get_reader().SOURCE_FILE_COLUMN_NAME)
+        return ''.join(
+            f'\ncreate index {table_name}_{col}_idx on {table_name} ({col});'
+            for col in indexable
+        )
+
+    @classmethod
+    def get_post_hypertable_sql(cls, table_name: str) -> str | None:
+        """Return SQL to run after hypertable creation and chunk interval setup, or None. Override in subclasses."""
+        return None
 
     @classmethod
     @abstractmethod
