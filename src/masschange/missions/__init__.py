@@ -11,10 +11,15 @@ class Mission:
     """Contains basic mission-wide configuration used by member datasets"""
     id: str
     label: str
+    # Used internally (e.g. to reject pre-launch timestamps of products which opt in); not part of the API, so excluded
+    # from asdict(), whose output is served by /missions and in product descriptions
     launch_date: Optional[datetime] = None
 
+    _NON_API_FIELDS = ('launch_date',)
+
     def asdict(self):
-        return asdict(self)
+        """Return the mission's API representation"""
+        return {key: value for key, value in asdict(self).items() if key not in self._NON_API_FIELDS}
 
 
 class Missions(Enum):
