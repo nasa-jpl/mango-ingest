@@ -1,7 +1,7 @@
 # Punchlist: `offred-performance-optimisations` pre-deployment fixes — status
 
 Pre-deployment review of the `offred-performance-optimisations` branch (first written 16 Dec 2026 at `d311e5f`; status
-updated 19 Dec 2026). The 14 review items are all resolved in code except item 8, a decision. What remains before
+updated 19 Dec 2026). All 14 review items are resolved. What remains before
 deploying is in **Open before deployment** below.
 
 Related documents:
@@ -20,7 +20,7 @@ Related documents:
 - Architecture introduced by the branch: ingest workers DELETE + COPY + enqueue a refresh request
   (`_cagg_refresh_requests`) in one transaction; the `mango-cagg-refresher` service refreshes each dataset's caggs over
   the requested windows, lowest level first, under a per-dataset advisory lock, and recompresses reloaded chunks.
-- Tests: 601 passed at the pre-branch baseline; 12 failed at `d311e5f`. Now **651 passed, 0 failed**.
+- Tests: 601 passed at the pre-branch baseline; 12 failed at `d311e5f`. Now **653 passed, 0 failed**.
 
 ## Resolved
 
@@ -33,6 +33,7 @@ Related documents:
 | 5 | Post-reload recompression targeted the wrong chunks, without lock timeouts | `24dab09` (changed span, half-open overlap, partial chunks only, lock timeout, `RECOMPRESS_AFTER_RELOAD` flag), `77207cb`, `0f7b0aa`, `6201942`; redesigned by `2d629c0` (once per chunk, in the refresher) and `01c75fe` (periodic sweep) | `tests/caggrefresh/test_recompression.py` |
 | 6 | Refresh windows assumed the session timezone was UTC | `6b1f5cc` (`timezone=UTC` on all connections) | `test_refresher_populates_every_level_completely_and_drains_queue` (failed on a non-UTC server before the fix) |
 | 7 | Decompression limit disabled on every pooled connection | `6b1f5cc` (removed from pool options; ingest keeps `SET LOCAL`) | — |
+| 8 | API contract change: `Mission.asdict()` exposed the new `launch_date` in `/missions` and product `describe()` output | `802b9a0` (excluded from `asdict()`; still available internally) | `tests/missions/test_missions.py` |
 | 9 | Unescaped LIKE patterns for cagg names | `72a0625`, completed by `8382d7f` (separator escaped; one shared pattern) | `test_cagg_name_like_pattern_escapes_wildcards_and_separator` |
 | 10 | Dead OFFRED cagg prototype and its dispatch | `72a0625` (removed) | — |
 | 11 | Advisory lock leak if unlock fails | `72a0625` (connection discarded) | — |
@@ -45,12 +46,6 @@ request table creation, TimescaleDB 2.31 catalog join, OFFRED source file id, mi
 `docs/developer-notes.md` section 2.
 
 ## Open before deployment
-
-### Decision needed
-
-- **Item 8, API contract change (unresolved).** `Mission.asdict()` now includes `launch_date`, which appears in the
-  `/missions` response (`api/routers/missions.py`) and in every product's `describe()` output
-  (`dataproducts/dataproduct.py`). Either accept it deliberately (and tell API consumers), or exclude it from `asdict()`.
 
 ### Questions for production
 
