@@ -2,7 +2,7 @@ import logging
 
 from masschange.db.conn import get_db_cursor
 from masschange.db.constants.tablenames import INGEST_MANAGER_TABLE_NAME, INGEST_MANAGER_ACTIVE_PARTITION_TABLE_NAME, \
-    INGEST_MANAGER_COMPLETED_PARTITION_TABLE_NAME
+    INGEST_MANAGER_COMPLETED_PARTITION_TABLE_NAME, CAGG_REFRESH_REQUESTS_TABLE_NAME
 
 log = logging.getLogger()
 
@@ -66,3 +66,34 @@ def ensure_ingest_manager_tables_exist() -> None:
         """
         cur.execute(sql)
         log.info(f'Ensured presence of ingest manager tables!')
+
+
+def ensure_cagg_refresh_request_table_exists() -> None:
+    """
+    Ensure existence of the queue table through which ingest workers (and ensure) request continuous-aggregate
+    refreshes, to be performed by the cagg refresher service.  Each row describes a changed window of a dataset's base
+    (level-0) table; the refresher derives the window for each aggregation level itself.
+    """
+
+    with get_db_cursor() as cur:
+        sql = f"""
+            CREATE TABLE IF NOT EXISTS {CAGG_REFRESH_REQUESTS_TABLE_NAME}
+            (
+            id              BIGSERIAL PRIMARY KEY,
+            product_id_str  VARCHAR NOT NULL,
+            version         VARCHAR,  -- NULL denotes the legacy null version
+            instrument_id   VARCHAR NOT NULL,
+            span_begin      TIMESTAMPTZ NOT NULL,
+            span_end        TIMESTAMPTZ NOT NULL,
+            requested_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at TIMESTAMPTZ DEFAULT NULL,
+            last_error      TEXT DEFAULT NULL,
+            CHECK (span_begin <= span_end)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_cagg_refresh_requests_dataset
+            ON {CAGG_REFRESH_REQUESTS_TABLE_NAME} (product_id_str, version, instrument_id, id);
+        """
+        cur.execute(sql)
+        log.info(f'Ensured presence of cagg refresh request table!')
