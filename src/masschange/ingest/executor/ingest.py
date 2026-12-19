@@ -143,6 +143,12 @@ def delete_overlapping_data_by_temporal_bounds(dataset: Dataset, data_temporal_s
         log.debug(f'purged data from {table_name} for span {data_temporal_span}')
 
 
+# Arbitrary fixed int4 key identifying per-source-file reload advisory locks (two-key form), to avoid collision with any
+# other advisory lock use.  The second key is hashtext('<table name>:<source file id>'); a hash collision between two
+# files would only serialise their loads.
+SOURCE_FILE_RELOAD_ADVISORY_LOCK_NAMESPACE = 0x6D737266  # 'msrf'
+
+
 def delete_overlapping_data_by_source_fname(dataset: Dataset, source_file_name: str, limit_to_temporal_span: TimeSpan,
                                             cur=None):
     '''
@@ -169,14 +175,22 @@ def delete_overlapping_data_by_source_fname(dataset: Dataset, source_file_name: 
     source_file_name_id = dataset.product.get_reader().get_source_file_id(source_file_name)
 
     with _cursor_or_new(cur) as cur:
+        # Serialise loads of the same source file: without this, two concurrent loads of one file (e.g. a re-crawl)
+        # would each delete before the other's rows are visible, then both insert, duplicating its rows.  The lock is
+        # held until the caller's transaction (which also loads the replacement rows) ends.
+        cur.execute("SELECT pg_advisory_xact_lock(%(namespace)s, hashtext(%(lock_name)s));",
+                    {'namespace': SOURCE_FILE_RELOAD_ADVISORY_LOCK_NAMESPACE,
+                     'lock_name': f'{table_name}:{source_file_name_id}'})
+
         sql = f"""
             DELETE 
             FROM {table_name}
-                WHERE   {source_file_column_name} = '{source_file_name_id}'
+                WHERE   {source_file_column_name} = %(source_file_id)s
                     AND {dataset.product.TIMESTAMP_COLUMN_NAME} >= %(from_dt)s
                     AND {dataset.product.TIMESTAMP_COLUMN_NAME} <= %(to_dt)s
                 """
-        cur.execute(sql, {'from_dt': limit_to_temporal_span.begin, 'to_dt': limit_to_temporal_span.end})
+        cur.execute(sql, {'source_file_id': source_file_name_id,
+                          'from_dt': limit_to_temporal_span.begin, 'to_dt': limit_to_temporal_span.end})
         log.debug(f'purged data from {table_name} for source file name {source_file_name}')
 
 _MAX_FUTURE_DELTA = timedelta(days=1)
