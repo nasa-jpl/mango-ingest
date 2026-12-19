@@ -2,7 +2,9 @@
 Continuous-aggregate refresher service.
 
 Consumes the cagg refresh request queue written by the ingest workers (see db/data/caggrefreshqueue.py), refreshing every
-aggregation level of each dataset over its requested windows, lowest level first, then deleting the requests.
+aggregation level of each dataset over its requested windows, lowest level first, then deleting the requests.  For
+products with RECOMPRESS_AFTER_RELOAD, it then recompresses the chunks those windows left partially compressed, once per
+chunk (see db/data/compression.py), and, when idle, periodically sweeps for any such chunk left partially compressed.
 
 The unit of work is a dataset, guarded by a per-dataset session-level advisory try-lock, so any number of replicas may
 run safely: concurrent refreshes within one cagg hierarchy are impossible, while distinct datasets refresh in parallel.
@@ -20,14 +22,18 @@ import os
 import time
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import Collection, Dict, Iterator, Tuple
+from typing import Collection, Dict, Iterator, List, Optional, Tuple
 
 import psycopg2
 import psycopg2.errors
 
 from masschange.db.conn import get_db_cursor
-from masschange.db.data.caggrefreshqueue import DatasetKey, list_pending_datasets, claim, complete, record_failure
-from masschange.db.data.caggs import cagg_name_like_pattern, refresh_dataset_windows
+from masschange.dataproducts.utils import get_time_series_dataproducts
+from masschange.db.data.caggrefreshqueue import DatasetKey, list_pending_datasets, claim, complete, record_failure, \
+    list_pending_spans
+from masschange.db.data.caggs import cagg_name_like_pattern, refresh_dataset_windows, merge_spans
+from masschange.db.data.compression import recompress_reloaded_chunks, list_partially_compressed_chunks, \
+    recompress_chunk, PartiallyCompressedChunk
 from masschange.utils.logging import configure_root_logger
 
 log = logging.getLogger()
@@ -50,6 +56,12 @@ CONFLICT_RETRY_DELAY = timedelta(seconds=30)
 # mid-cascade throws away.
 DEFAULT_MAX_SPAN_PER_PASS = timedelta(hours=6)
 DEFAULT_MAX_REQUESTS_PER_PASS = 1000
+
+# Recompression sweep: when idle, at most this often, the refresher recompresses chunks of RECOMPRESS_AFTER_RELOAD
+# products left partially compressed (e.g. skipped on a lock timeout, or reloaded while the product was excluded), at
+# most this many chunks per sweep.  Chunks overlapping a pending refresh request are left to the refresh path.
+DEFAULT_RECOMPRESS_SWEEP_INTERVAL = timedelta(minutes=15)
+DEFAULT_RECOMPRESS_SWEEP_MAX_CHUNKS = 20
 
 
 @contextmanager
@@ -184,8 +196,13 @@ def clear_stale_refresh_registrations(table_name: str) -> int:
 class CaggRefresher:
     def __init__(self, poll_sleep_delay: timedelta, excluded_product_ids: Collection[str] = (),
                  max_span_per_pass: timedelta = DEFAULT_MAX_SPAN_PER_PASS,
-                 max_requests_per_pass: int = DEFAULT_MAX_REQUESTS_PER_PASS):
+                 max_requests_per_pass: int = DEFAULT_MAX_REQUESTS_PER_PASS,
+                 recompress_sweep_interval: Optional[timedelta] = DEFAULT_RECOMPRESS_SWEEP_INTERVAL,
+                 recompress_sweep_max_chunks: int = DEFAULT_RECOMPRESS_SWEEP_MAX_CHUNKS):
         self.poll_sleep_delay = poll_sleep_delay
+        self.recompress_sweep_interval = recompress_sweep_interval  # None disables the sweep
+        self.recompress_sweep_max_chunks = recompress_sweep_max_chunks
+        self.next_recompress_sweep_at = 0.0  # monotonic time; sweep on the first idle pass
         self.max_span_per_pass = max_span_per_pass
         self.max_requests_per_pass = max_requests_per_pass
         self.db_error_sleep_delay = timedelta(seconds=60)
@@ -211,7 +228,73 @@ class CaggRefresher:
                 if not loop_forever:
                     log.debug('No refresh requests pending - terminating cagg refresher')
                     return
+                self.sweep_if_due()
                 time.sleep(self.poll_sleep_delay.total_seconds())
+
+    def sweep_if_due(self) -> None:
+        """Run the recompression sweep if enabled and due.  Never raises."""
+        if self.recompress_sweep_interval is None or time.monotonic() < self.next_recompress_sweep_at:
+            return
+        self.next_recompress_sweep_at = time.monotonic() + self.recompress_sweep_interval.total_seconds()
+        try:
+            self.sweep_partially_compressed_chunks()
+        except Exception as e:
+            log.warning(f'Recompression sweep failed: {e}')
+
+    def sweep_partially_compressed_chunks(self) -> int:
+        """
+        Recompress up to recompress_sweep_max_chunks partially-compressed chunks of the datasets of non-excluded
+        RECOMPRESS_AFTER_RELOAD products, skipping chunks overlapping a pending refresh request (the refresh path will
+        recompress them, and their reload may still be in progress) and datasets held by another refresher.
+        Returns the number of chunks recompressed.
+        """
+        products_by_id = {}  # one product per id (a subclass, e.g. a test stub, may share its parent's id)
+        for product in get_time_series_dataproducts():
+            if product.RECOMPRESS_AFTER_RELOAD and product.get_full_id() not in self.excluded_product_ids:
+                products_by_id.setdefault(product.get_full_id(), product)
+        products = list(products_by_id.values())
+        if len(products) == 0:
+            return 0
+
+        pending_spans_by_table: Dict[str, List] = {}
+        for key, spans in list_pending_spans([product.get_full_id() for product in products]).items():
+            try:
+                pending_spans_by_table.setdefault(key.to_dataset().get_table_name(), []).extend(spans)
+            except Exception as e:
+                log.warning(f'Recompression sweep: could not resolve dataset {key}: {e}')
+
+        candidates_by_table: Dict[str, List[PartiallyCompressedChunk]] = {}
+        for product in products:
+            for chunk in list_partially_compressed_chunks(product.get_table_name_prefix()):
+                if not _is_dataset_table_of(product, chunk.hypertable_name):
+                    continue
+                pending_spans = pending_spans_by_table.get(chunk.hypertable_name, [])
+                if any(chunk.range_start < span.end and chunk.range_end > span.begin for span in pending_spans):
+                    continue
+                candidates_by_table.setdefault(chunk.hypertable_name, []).append(chunk)
+
+        recompressed_count = 0
+        for table_name, chunks in candidates_by_table.items():
+            budget = self.recompress_sweep_max_chunks - recompressed_count
+            if budget <= 0:
+                break
+            with dataset_refresh_lock(table_name) as (acquired, _):
+                if not acquired:
+                    log.debug(f'Recompression sweep: {table_name} is held by another refresher - skipping')
+                    continue
+                for chunk in chunks[:budget]:
+                    log.info(f'Recompression sweep: recompressing {chunk.schema}.{chunk.name} of {table_name}')
+                    try:
+                        recompress_chunk(chunk.schema, chunk.name)
+                        recompressed_count += 1
+                    except Exception as e:
+                        log.warning(f'Recompression sweep: recompressing {chunk.schema}.{chunk.name} failed: {e}')
+
+        remaining_count = sum(len(chunks) for chunks in candidates_by_table.values()) - recompressed_count
+        if recompressed_count > 0 or remaining_count > 0:
+            log.info(f'Recompression sweep recompressed {recompressed_count} chunk(s); '
+                     f'{remaining_count} left for later sweeps')
+        return recompressed_count
 
     def process_pending(self) -> int:
         """Make one pass over all datasets with pending requests. Returns the number of datasets processed."""
@@ -277,7 +360,25 @@ class CaggRefresher:
             deleted_count = complete(key, ids)
             log.info(f'refreshed caggs of {table_name} for {deleted_count} request(s) '
                      f'in {time.perf_counter() - start:.1f}s')
+
+            if dataset.product.RECOMPRESS_AFTER_RELOAD:
+                # Once per chunk over all the claimed windows, rather than once per reloaded file.  Still under the
+                # dataset lock, so no other refresher recompresses the same chunks meanwhile.  Best-effort.
+                recompress_reloaded_chunks(table_name, merge_spans(spans))
             return True
+
+
+def _is_dataset_table_of(product, table_name: str) -> bool:
+    """
+    Whether table_name is the base table of a dataset of product: its table-name prefix, optionally a version, then an
+    instrument id (see Dataset.get_table_name).  Excludes the tables of another product whose prefix extends this one.
+    """
+    prefix = product.get_table_name_prefix() + '_'
+    if not table_name.startswith(prefix):
+        return False
+    parts = table_name[len(prefix):].split('_')
+    instrument_ids = {instrument_id.lower() for instrument_id in product.instrument_ids}
+    return len(parts) <= 2 and parts[-1] in instrument_ids
 
 
 def _parse_excluded_product_ids(value: str) -> Collection[str]:
@@ -300,5 +401,11 @@ if __name__ == '__main__':
         excluded_product_ids=_parse_excluded_product_ids(os.environ.get('CAGG_REFRESH_EXCLUDE_PRODUCTS', '')),
         max_span_per_pass=timedelta(hours=float(os.environ.get('CAGG_REFRESH_MAX_SPAN_HOURS_PER_PASS')
                                                 or DEFAULT_MAX_SPAN_PER_PASS.total_seconds() / 3600)),
+        # 0 disables the recompression sweep
+        recompress_sweep_interval=timedelta(minutes=float(
+            os.environ.get('CAGG_REFRESH_RECOMPRESS_SWEEP_MINUTES')
+            or DEFAULT_RECOMPRESS_SWEEP_INTERVAL.total_seconds() / 60)) or None,
+        recompress_sweep_max_chunks=int(os.environ.get('CAGG_REFRESH_RECOMPRESS_SWEEP_MAX_CHUNKS')
+                                        or DEFAULT_RECOMPRESS_SWEEP_MAX_CHUNKS),
     )
     refresher.run(loop_forever=args.loop_forever)

@@ -11,7 +11,7 @@ derived from it by the refresher (see caggs.refresh_dataset_windows).
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import List, Optional, Tuple
+from typing import Collection, Dict, List, Optional, Tuple
 
 from masschange.dataproducts.datasetfactory import DatasetFactory
 from masschange.dataproducts.datasetversion import DatasetVersion
@@ -95,6 +95,22 @@ def list_pending_datasets() -> List[DatasetKey]:
     with get_db_cursor() as cur:
         cur.execute(sql, {'backoff_base': BACKOFF_BASE, 'backoff_max': BACKOFF_MAX})
         return [DatasetKey(*row) for row in cur.fetchall()]
+
+
+def list_pending_spans(product_id_strs: Collection[str]) -> Dict[DatasetKey, List[TimeSpan]]:
+    """Return the requested spans of every pending request of the given products' datasets, whether or not backing off"""
+    sql = f"""
+        SELECT product_id_str, version, instrument_id, span_begin, span_end
+        FROM {CAGG_REFRESH_REQUESTS_TABLE_NAME}
+        WHERE product_id_str = ANY(%(product_id_strs)s)
+    """
+    spans: Dict[DatasetKey, List[TimeSpan]] = {}
+    with get_db_cursor() as cur:
+        cur.execute(sql, {'product_id_strs': list(product_id_strs)})
+        for product_id_str, version, instrument_id, span_begin, span_end in cur.fetchall():
+            key = DatasetKey(product_id_str, version, instrument_id)
+            spans.setdefault(key, []).append(TimeSpan(begin=span_begin, end=span_end))
+    return spans
 
 
 def claim(key: DatasetKey, max_span: Optional[timedelta] = None,

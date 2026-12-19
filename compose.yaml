@@ -132,6 +132,8 @@ services:
       - TSDB_PASSWORD=${DB_PASSWORD}
       - CAGG_REFRESH_EXCLUDE_PRODUCTS
       - CAGG_REFRESH_MAX_SPAN_HOURS_PER_PASS
+      - CAGG_REFRESH_RECOMPRESS_SWEEP_MINUTES
+      - CAGG_REFRESH_RECOMPRESS_SWEEP_MAX_CHUNKS
     deploy:
       mode: replicated
       # safe to increase: refreshes are serialised per-dataset by advisory lock, and distinct datasets refresh in parallel
