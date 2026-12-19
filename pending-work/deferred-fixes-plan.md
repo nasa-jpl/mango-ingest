@@ -15,24 +15,55 @@ hold an 18-19 character abbreviation (e.g. `40300NYA4220010052`), cut from fixed
 4-digit field and the start/end times, so distinct files could share one id.
 
 **Hazard until this is done.** A reload of a historically-ingested file deletes rows with its *new* id only, so its
-legacy-id rows survive and the file's data is duplicated. No fallback deletes legacy ids: that would also delete the rows
-of every other file sharing the legacy id. Avoid reloading historical OFFRED files (e.g. by re-crawl) until this item is
-done, or accept duplicates that this item then cleans up.
+legacy-id rows survive and the file's data is duplicated. Pause OFFRED reloads (e.g. re-crawls of historical files) until
+this item is done, or accept duplicates that this item then cleans up.
+
+**Approach: a one-off migration script, not a compatibility fallback in the reload DELETE.** Also deleting a file's
+legacy id on reload was considered and rejected:
+- where several files share a legacy id, it deletes the other files' rows in the reload window (the same silent loss the
+  new id fixes), until each of those files is reloaded;
+- it only repairs files that happen to be reloaded, so the legacy format, and the code deriving it, would stay forever;
+- it leaves existing duplicates in place;
+- making it safe (only for legacy ids produced by exactly one file) needs the same ingest-history mapping the script
+  builds, at which point doing the work up front costs no more.
+A guarded fallback (legacy id deleted only if the ingest history shows exactly one file produced it) remains an option as a
+stopgap, only if OFFRED reloads cannot be paused until the script has run.
 
 **Plan.**
-1. From the ingest manager history (`_ingestmgr_crawled_files`, `status = 'INGEST_SUCCESS'`), map each legacy id to the
-   basenames that produced it (legacy id = `replace(substr(<basename>, 8, 22), '_', '')`; see the query in the bug note).
-2. Legacy ids produced by exactly one file: rewrite in place,
-   `UPDATE <table> SET source_file_name = '<basename without .out>' WHERE source_file_name = '<legacy id>'`, one id at a time
-   and time-bounded by the file's span, to limit decompression of compressed chunks (lift
-   `timescaledb.max_tuples_decompressed_per_dml_transaction` with `SET LOCAL`, as ingest does).
-3. Legacy ids produced by several files: these rows may be duplicated or partly deleted, and cannot be attributed to a
-   file. Delete them over the union of those files' time windows, then reingest each of those files once (under its new id).
-4. Recompress the affected chunks (the cagg refresher's recompression sweep picks up partially-compressed chunks) and
-   let the reingests' refresh requests update the caggs.
+1. **Survey production first** (decides how much is renamed versus reingested):
+   - collisions: the per-legacy-id query in `offred-source-file-id-bug.md` ("Is it happening?");
+   - coverage: compare `SELECT DISTINCT source_file_name` of each OFFRED hypertable with the legacy ids derivable from
+     `_ingestmgr_crawled_files`. The ingest table only knows files that went through the crawler: data loaded before the
+     ingest manager existed, or by the `ingest.py run` CLI, is absent, and if production files arrived as zips the table
+     may hold the zip names (`GF1_CX_XXX_4_221520919_0001.zip`) rather than the `.out` names inside. Check which.
+2. **Build the mapping**: from `_ingestmgr_crawled_files` (`status = 'INGEST_SUCCESS'`, OFFRED product ids), map each
+   legacy id (Python: `basename[7:29].replace('_', '')`; SQL: `replace(substr(<basename>, 8, 22), '_', '')`) to the set of
+   `.out` basenames that produced it, per instrument (GF1/GF2 hypertable). Classify each stored legacy id as:
+   - **unique**: produced by exactly one file: rename;
+   - **shared**: produced by several files: cannot be attributed, so delete and reingest (step 4);
+   - **unaccounted**: stored but absent from the mapping: report only; resolve by hand (e.g. from the file archive).
+   Persist the mapping and classification to a work table (e.g. `_offred_source_id_migration`), so runs can resume and be
+   audited.
+3. **Rename unique ids, chunk by chunk.** `source_file_name` is a `segmentby` column, so updating it rewrites the
+   compressed data: in effect a reload of the whole history, minus re-reading files. Per chunk, in its own transaction:
+   decompress the chunk (or rely on DML decompression with `SET LOCAL
+   timescaledb.max_tuples_decompressed_per_dml_transaction = 0`), run one
+   `UPDATE <chunk> SET source_file_name = CASE source_file_name WHEN '<legacy>' THEN '<full>' ... END
+   WHERE source_file_name IN (<that chunk's unique legacy ids>)`, recompress, commit, and record the chunk as done in the
+   work table. One statement per chunk, not per id: per-id updates would decompress each chunk repeatedly.
+   Requirements: resumable (skip done chunks), throttled (configurable pause between chunks), `SET LOCAL lock_timeout`,
+   dry-run mode reporting row counts per chunk, and run with OFFRED loading paused.
+4. **Shared ids**: delete their rows over the union of the sharing files' time windows, then reingest each of those files
+   once (under its new id). Do this in the same reload pass as item 2, since the affected data overlaps.
+5. **Caggs**: the UPDATEs log cagg invalidations over the whole history although aggregate values do not change (caggs do
+   not group by `source_file_name`). Drain them together with the pre-existing ~1M invalidations, after the script, by
+   enqueueing refresh requests over the migrated span for the cagg refresher; check refresh durations and temp-file use
+   against `temp_file_limit` on a sample first.
+6. **Script tests** (on a test DB): unique ids renamed; shared and unaccounted ids untouched and reported; resume after
+   interruption skips done chunks; chunks end fully compressed; row counts per chunk unchanged.
 
-**Done when.** No `source_file_name` in either OFFRED hypertable lacks the `GF[12]_CX_` prefix, and the duplicate-key
-check of item 2 finds none.
+**Done when.** No `source_file_name` in either OFFRED hypertable lacks the `GF[12]_CX_` prefix, the work table lists no
+pending chunk or unresolved id, and the duplicate-key check of item 2 finds none.
 
 ## 2. OFFRED historical data: rows with truncated `pcf_name` / `unit`
 
