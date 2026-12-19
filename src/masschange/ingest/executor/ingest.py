@@ -211,37 +211,6 @@ def _reject_out_of_range_timestamps(df: pd.DataFrame, product: DataProduct, src_
     return df
 
 
-def _recompress_offred_chunks(table_name: str, span: TimeSpan) -> None:
-    """
-    After a reload into compressed OFFRED chunks, recompress and reclaim row-store space.
-    compress_chunk moves reinserted rows back into the columnstore; VACUUM + REINDEX then
-    reclaim the heap and index bloat left behind by the reload.
-    """
-    with get_db_cursor() as cur:
-        cur.execute("""
-            SELECT chunk_schema, chunk_name
-            FROM timescaledb_information.chunks
-            WHERE hypertable_schema = 'public'
-              AND hypertable_name   = %(table_name)s
-              AND range_start       <= %(to_dt)s
-              AND range_end         >= %(from_dt)s
-              AND is_compressed     = true
-        """, {'table_name': table_name, 'from_dt': span.begin, 'to_dt': span.end})
-        chunks = [(row[0], row[1]) for row in cur.fetchall()]
-
-    for schema, name in chunks:
-        ch = f'{schema}.{name}'
-        log.info(f'Recompressing {ch} after reload into compressed chunk')
-        try:
-            with get_db_cursor() as cur:
-                cur.execute('SELECT compress_chunk(%s, if_not_compressed => true)', (ch,))
-            with get_db_cursor(autocommit=True) as cur:
-                cur.execute(f'VACUUM {schema}.{name}')
-                cur.execute(f'REINDEX TABLE {schema}.{name}')
-        except Exception as e:
-            log.warning(f'Post-reload recompression of {ch} failed: {e}')
-
-
 def ingest_df(df: pd.DataFrame, table_name: str, cur=None) -> None:
     """
     Bulk-load df into table_name via COPY. If cur is provided, the load joins (and is committed by) the caller's
@@ -311,7 +280,8 @@ def ingest_file_to_db(product: DataProduct, src_filepath: Union[str, Path]):
 
     # Delete the data being replaced, load the new data and request a cagg refresh in a single transaction, so that a
     # failed load neither loses the old data nor leaves the caggs unaware of a change.  The caggs themselves are
-    # refreshed asynchronously by the cagg refresher service.
+    # refreshed asynchronously by the cagg refresher service, which also recompresses chunks left partially compressed
+    # by the reload, for products with RECOMPRESS_AFTER_RELOAD (see db/data/compression.py).
     with get_db_cursor() as cur:
         # Lift the per-transaction decompression limit so that a reload into a compressed chunk does not
         # fail mid-delete.  SET LOCAL ensures the setting is scoped to this transaction and does not leak
@@ -319,12 +289,9 @@ def ingest_file_to_db(product: DataProduct, src_filepath: Union[str, Path]):
         cur.execute("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0")
         deletion_span = delete_overlapping_data(dataset, data_temporal_span, src_filepath, cur=cur)
         ingest_df(pd_df, table_name, cur=cur)
+        changed_span = data_temporal_span.union(deletion_span, allow_disconnected_spans=True)
         if dataset.is_time_series_dataset():
-            changed_span = data_temporal_span.union(deletion_span, allow_disconnected_spans=True)
             enqueue_refresh(cur, dataset, changed_span)
-
-    if "OFFRED" in product.get_full_id():
-        _recompress_offred_chunks(table_name, data_temporal_span)
 
     update_metadata(dataset, data_span=data_temporal_span, channel_ids=channel_ids)
 
