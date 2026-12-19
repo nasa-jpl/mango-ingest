@@ -1,10 +1,13 @@
 import os
+import shutil
+import tempfile
 import unittest
 from tests.ingest.base import IngestTestCaseBase
 from datetime import datetime, timezone, timedelta
 
 from masschange.dataproducts.implementations.gracefo.offred.offred import GraceFOOffredDataProduct
 from masschange.ingest.executor.datafilereaders.gracefo.offred.offred import GraceFOOffredDataFileReader
+from masschange.db.conn import get_db_cursor
 from masschange.ingest.executor.ingest import ingest_file_to_db
 from masschange.dataproducts.datasetversion import DatasetVersion
 from masschange.dataproducts.datasetfactory import DatasetFactory
@@ -77,6 +80,36 @@ class DataOverwriteByFileNameIngestTestCase(IngestTestCaseBase):
 
         self.assertEqual(previous_record_count * 2, current_record_count)
         self.assertEqual(self.expected_record_count, current_record_count)
+
+    def test_files_differing_only_in_start_and_end_times_are_kept_apart(self):
+        # Files whose names differ only in fields the source file id once omitted (the 4-digit field and the start/end
+        # times) shared an id, so loading the second deleted the first's rows.  Same content, so the rows double.
+        temp_dir = tempfile.mkdtemp()
+        try:
+            renamed_files = [os.path.join(temp_dir, name) for name in
+                             ['GF1_CX_777777_YYY_4_777777777_7777_22152062134_22152083936.out',
+                              'GF1_CX_777777_YYY_4_777777777_7777_22152083936_22152110000.out']]
+            for renamed_file in renamed_files:
+                shutil.copy(self.data_file1, renamed_file)
+
+            ingest_file_to_db(self.product, renamed_files[0])
+            single_file_record_count = len(self._select_all())
+            ingest_file_to_db(self.product, renamed_files[1])
+            ingest_file_to_db(self.product, renamed_files[0])  # a reload replaces only its own rows
+
+            rows = self._select_all()
+            self.assertEqual(single_file_record_count * 2, len(rows))
+            with get_db_cursor() as cur:
+                cur.execute(f'SELECT DISTINCT source_file_name FROM {self.dataset.get_table_name()}')
+                stored_ids = {row[0] for row in cur.fetchall()}
+            self.assertEqual({os.path.splitext(os.path.basename(f))[0] for f in renamed_files}, stored_ids)
+        finally:
+            shutil.rmtree(temp_dir)
+
+    def _select_all(self):
+        return self.dataset.select(datetime(2000, 1, 1, tzinfo=timezone.utc), datetime(2999, 1, 1, tzinfo=timezone.utc),
+                                   aggregation_level=0, limit_data_span=False)
+
 
 if __name__ == '__main__':
     unittest.main()

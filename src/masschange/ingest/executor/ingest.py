@@ -157,11 +157,12 @@ def delete_overlapping_data_by_source_fname(dataset: Dataset, source_file_name: 
         sql = f"""
             DELETE 
             FROM {table_name}
-                WHERE   {source_file_column_name} = '{source_file_name_id}'
+                WHERE   {source_file_column_name} = %(source_file_id)s
                     AND {dataset.product.TIMESTAMP_COLUMN_NAME} >= %(from_dt)s
                     AND {dataset.product.TIMESTAMP_COLUMN_NAME} <= %(to_dt)s
                 """
-        cur.execute(sql, {'from_dt': limit_to_temporal_span.begin, 'to_dt': limit_to_temporal_span.end})
+        cur.execute(sql, {'source_file_id': source_file_name_id,
+                          'from_dt': limit_to_temporal_span.begin, 'to_dt': limit_to_temporal_span.end})
         log.debug(f'purged data from {table_name} for source file name {source_file_name}')
 
 def ingest_df(df: pd.DataFrame, table_name: str) -> None:
