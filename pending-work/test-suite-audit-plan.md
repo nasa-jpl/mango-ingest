@@ -21,16 +21,20 @@ Evidence is labelled:
 
 ## Priority 1: wrong target, or a probable bug locked in
 
-### 1. AC11A is never tested
+### 1. AC11A was never tested
 
 Issue: [#368](https://github.com/nasa-jpl/mango-ingest/issues/368)
 
-`tests/ingest/datasets/gracefo/primary/test_ac11a.py` is a copy of the AC01A test: product, class name and table names.
-**Mutation:** AC11A timestamps shifted by 999 days; full suite passed.
+`tests/ingest/datasets/gracefo/primary/test_ac11a.py` was a copy of the AC01A test: product, class name and table names.
+**Mutation:** AC11A timestamps shifted by 999 days; full suite passed. With the test fixed, that shift and a 1-second
+shift both fail it.
 
-- [ ] Point it at `GraceFOAc11ADataProduct` and `gracefo_ac11a_04_{c,d}`, and rename the class. Fixtures already exist:
-      `tests/input_data/test_unzipped/AC11A_2023-07-01_{C,D}_04.txt`.
-- [ ] Take the expected rows from the fixture files, not from the ingested output.
+- [x] Point it at `GraceFOAc11ADataProduct` and `gracefo_ac11a_04_{c,d}`, and rename the class.
+- [x] Check the expected rows against the fixture files (`tests/input_data/test_unzipped/AC11A_2023-07-01_{C,D}_04.txt`).
+      They needed no change, as the AC11A and AC01A fixtures hold identical data rows.
+- [ ] Use fixtures with distinct, non-zero accelerations for AC11A and AC01A. All six are zero in every row, so mixed-up
+      columns go unnoticed (**mutation:** AC11A `lin_accl_x` and `lin_accl_y` swapped; the fixed test still passed).
+      Needs a short extract of real data, or a hand-edited fixture.
 - [ ] Add a test that every product class has a dataset test, and that no two modules share a `dataset_cls`.
 
 ### 2. `orbit_direction` appears inverted, and the tests expect the inverted value
