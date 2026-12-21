@@ -1,14 +1,14 @@
 import unittest
 from datetime import datetime, timezone
-from masschange.dataproducts.implementations.gracefo.primary.ac01a import GraceFOAc01ADataProduct
+from masschange.dataproducts.implementations.gracefo.primary.ac11a import GraceFOAc11ADataProduct
 from tests.ingest.datasets.base import DatasetReaderTestCaseBase
 
 
-class GraceFOAc01ADatasetReaderTestCase(DatasetReaderTestCaseBase):
+class GraceFOAc11ADatasetReaderTestCase(DatasetReaderTestCaseBase):
     test_data_path = './tests/input_data/test_unzipped/'
     data_is_zipped = False
-    dataset_cls = GraceFOAc01ADataProduct
-    expected_table_names = ['gracefo_ac01a_04_c', 'gracefo_ac01a_04_d']
+    dataset_cls = GraceFOAc11ADataProduct
+    expected_table_names = ['gracefo_ac11a_04_c', 'gracefo_ac11a_04_d']
     expected_field_types = [int, int, str, str, float, float, float, float, float, float, int,
                             bool, bool, bool, bool, bool, bool, bool, bool, datetime]
     expected_table_row_counts = [100, 100]
