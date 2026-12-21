@@ -1,4 +1,5 @@
 import os
+import tempfile
 from datetime import timedelta
 from unittest import mock
 
@@ -114,11 +115,54 @@ class RecompressionSweepTestCase(RecompressionTestCaseBase):
         self.assertEqual(0, CaggRefresher(poll_sleep_delay=timedelta(0)).sweep_partially_compressed_chunks())
         self.assertGreater(self._partial_count(), 0)
 
-    def test_sweep_respects_chunk_budget_and_exclusions(self):
+    def _load_two_partial_chunks(self, instrument_id: str):
+        """
+        Switch to instrument_id's dataset, and leave it with two partially compressed chunks and no pending requests.
+        The fixture files' rows all fall in one 3h chunk, so the second file is shifted by 6h.
+        """
+        self.dataset = DatasetFactory.create(self.product, DatasetVersion('00'), instrument_id)
+        self.table_name = self.dataset.get_table_name()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            loaded_files = []
+            for source_file, obt_prefix in [(RecompressionTestCaseBase.data_file1, '133333333'),
+                                            (RecompressionTestCaseBase.data_file2, '133335493')]:
+                loaded_file = os.path.join(temp_dir, os.path.basename(source_file).replace('GF1', instrument_id))
+                with open(source_file) as src, open(loaded_file, 'w') as dest:
+                    dest.write(src.read().replace('133333333', obt_prefix))  # leading digits of OBT_Integer (seconds)
+                loaded_files.append(loaded_file)
+            self.data_file1, self.data_file2 = loaded_files
+            self._load_compressed_then_reload()
+        self._drop_requests()
+        self.assertEqual(2, self._partial_count())
+
+    def test_sweep_respects_chunk_budget(self):
+        self._load_two_partial_chunks('GF1')
+
+        disabled = CaggRefresher(poll_sleep_delay=timedelta(0), recompress_sweep_max_chunks=0)
+        self.assertEqual(0, disabled.sweep_partially_compressed_chunks())
+        self.assertEqual(2, self._partial_count())
+
+        refresher = CaggRefresher(poll_sleep_delay=timedelta(0), recompress_sweep_max_chunks=1)
+        self.assertEqual(1, refresher.sweep_partially_compressed_chunks())
+        self.assertEqual(1, self._partial_count())  # left for the next sweep
+        self.assertEqual(1, refresher.sweep_partially_compressed_chunks())
+        self.assertEqual(0, self._partial_count())
+
+    def test_sweep_chunk_budget_is_per_dataset(self):
+        # one dataset's backlog must not use up another's budget
+        table_names = []
+        for instrument_id in ('GF1', 'GF2'):
+            self._load_two_partial_chunks(instrument_id)
+            table_names.append(self.table_name)
+
+        refresher = CaggRefresher(poll_sleep_delay=timedelta(0), recompress_sweep_max_chunks=1)
+        self.assertEqual(2, refresher.sweep_partially_compressed_chunks())
+        for self.table_name in table_names:
+            self.assertEqual(1, self._partial_count(), self.table_name)
+
+    def test_sweep_respects_exclusions(self):
         self._load_compressed_then_reload()
         self._drop_requests()
-        self.assertEqual(0, CaggRefresher(poll_sleep_delay=timedelta(0), recompress_sweep_max_chunks=0)
-                         .sweep_partially_compressed_chunks())
         self.assertEqual(0, CaggRefresher(poll_sleep_delay=timedelta(0),
                                           excluded_product_ids=[self.product.get_full_id()])
                          .sweep_partially_compressed_chunks())
