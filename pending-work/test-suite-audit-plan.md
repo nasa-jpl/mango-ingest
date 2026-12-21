@@ -35,7 +35,8 @@ shift both fail it.
 - [ ] Use fixtures with distinct, non-zero accelerations for AC11A and AC01A. All six are zero in every row, so mixed-up
       columns go unnoticed (**mutation:** AC11A `lin_accl_x` and `lin_accl_y` swapped; the fixed test still passed).
       Needs a short extract of real data, or a hand-edited fixture.
-- [ ] Add a test that every product class has a dataset test, and that no two modules share a `dataset_cls`.
+- [x] Add a test that every product has a dataset test, and that no two test cases cover the same product:
+      `tests/ingest/datasets/test_coverage.py`. It fails if the original AC11A mistake is put back.
 
 ### 2. `orbit_direction` appears inverted, and the tests expect the inverted value
 
