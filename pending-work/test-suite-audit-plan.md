@@ -23,6 +23,8 @@ Evidence is labelled:
 
 ### 1. AC11A is never tested
 
+Issue: [#368](https://github.com/nasa-jpl/mango-ingest/issues/368)
+
 `tests/ingest/datasets/gracefo/primary/test_ac11a.py` is a copy of the AC01A test: product, class name and table names.
 **Mutation:** AC11A timestamps shifted by 999 days; full suite passed.
 
@@ -32,6 +34,8 @@ Evidence is labelled:
 - [ ] Add a test that every product class has a dataset test, and that no two modules share a `dataset_cls`.
 
 ### 2. `orbit_direction` appears inverted, and the tests expect the inverted value
+
+Issue: [#369](https://github.com/nasa-jpl/mango-ingest/issues/369)
 
 `get_orbit_direction()` (`src/masschange/db/data/geolocation.py:48`) returns `'A'` where z is *decreasing*, contradicting
 its docstring. `test_gnv1a`, `test_gnv1b` and `test_glv1b` expect that output: the first GNV1A row has z velocity
