@@ -16,6 +16,8 @@ hashes below name those squashed commits. The unsquashed history, with each fix 
 | `33f5ce5` | Recompression of reloaded chunks, in the refresher | `24dab09`, `77207cb`, `0f7b0aa`, `6201942`, `2d629c0`, `01c75fe` |
 | `59582f8` | OFFRED source file id; no truncated columns | `6995464` |
 | `bd86dc9` | Missing `@classmethod`s | `57456cf` |
+| `4a0db4a` | Per-dataset chunk budget for the recompression sweep | `e45a637` |
+| `c4ef0d3` | AC11A dataset test; dataset test coverage check | `16cd8e5`, `d8e839f` |
 
 Contents:
 1. [Cagg refresh windows split at non-bucket edges](#1-cagg-refresh-windows-split-at-non-bucket-edges)
@@ -197,8 +199,8 @@ the Commit column names that commit.
 - **`33f5ce5`: periodic sweep for partially-compressed chunks.** That path can miss chunks: one skipped on a lock
   timeout, a refresher crash after `complete()`, or a reload while the product was excluded from refresh. When idle, at
   most every `CAGG_REFRESH_RECOMPRESS_SWEEP_MINUTES` (default 15; 0 disables), the refresher finds such chunks in the
-  catalog and recompresses up to `CAGG_REFRESH_RECOMPRESS_SWEEP_MAX_CHUNKS` (default 20) of them. Chunks overlapping a
-  pending refresh request are left to the refresh path.
+  catalog and recompresses up to `CAGG_REFRESH_RECOMPRESS_SWEEP_MAX_CHUNKS` (default 20) of them per dataset. Chunks
+  overlapping a pending refresh request are left to the refresh path.
 
 ### OFFRED source file identity (`59582f8`)
 
