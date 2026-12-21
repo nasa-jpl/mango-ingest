@@ -1,7 +1,7 @@
 # Test suite audit: findings and fix plan
 
 Audit of 21 Dec 2026 at `91c414e`, looking for tests which are tautological, mock the behaviour under test, or sidestep
-it. Baseline: 653 passed, 580 skipped, 0 failed. Nothing here has been fixed yet.
+it. Baseline: 653 passed, 580 skipped, 0 failed. Ticked boxes have since been fixed.
 
 **Method.** The hand-written tests were read; the 145 per-dataset test modules were checked by script, and a sample read.
 Suspicions were then tested by mutation: break the code in a throwaway copy, run the suite, see whether anything fails.
@@ -96,10 +96,14 @@ went unnoticed. It also accepts any `ValueError`: looking up a nonexistent colum
 
 ### 8. Recompression sweep budget
 
-`test_sweep_respects_chunk_budget_and_exclusions` only uses a budget of 0. Ignoring a partial budget went unnoticed.
+`test_sweep_respects_chunk_budget_and_exclusions` only used a budget of 0, which stops the sweep before it reaches the
+per-table limit (`chunks[:budget]`). Ignoring a partial budget went unnoticed. Raising the budget to 1 would not have been
+enough: all rows of both OFFRED fixture files fall in one 3-hour chunk, so there was only one chunk to recompress.
 
-- [ ] With at least two partially compressed chunks in one table, sweep with a budget of 1; assert one is recompressed
-      and the rest remain.
+- [x] Split into `test_sweep_respects_chunk_budget` and `test_sweep_respects_exclusions`. The budget test shifts one
+      fixture by 6 hours to get two chunks, then sweeps with budgets of 0, 1 and 1 again.
+- [x] Budget made per dataset. It was shared by all datasets, so a GF1 backlog could keep GF2 from ever being swept.
+      `test_sweep_chunk_budget_is_per_dataset` covers it, with two partially compressed chunks in each of the two tables.
 
 ### 9. Dataset tests only check the first row
 

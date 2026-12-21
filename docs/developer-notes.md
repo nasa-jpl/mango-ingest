@@ -180,8 +180,8 @@ made along the way. They are listed here because they change behaviour that the 
 - **`01c75fe`: periodic sweep for partially-compressed chunks.** That path can miss chunks: one skipped on a lock
   timeout, a refresher crash after `complete()`, or a reload while the product was excluded from refresh. When idle, at
   most every `CAGG_REFRESH_RECOMPRESS_SWEEP_MINUTES` (default 15; 0 disables), the refresher finds such chunks in the
-  catalog and recompresses up to `CAGG_REFRESH_RECOMPRESS_SWEEP_MAX_CHUNKS` (default 20) of them. Chunks overlapping a
-  pending refresh request are left to the refresh path.
+  catalog and recompresses up to `CAGG_REFRESH_RECOMPRESS_SWEEP_MAX_CHUNKS` (default 20) of them per dataset. Chunks
+  overlapping a pending refresh request are left to the refresh path.
 
 ### OFFRED source file identity (`6995464`)
 
