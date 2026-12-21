@@ -59,7 +59,8 @@ DEFAULT_MAX_REQUESTS_PER_PASS = 1000
 
 # Recompression sweep: when idle, at most this often, the refresher recompresses chunks of RECOMPRESS_AFTER_RELOAD
 # products left partially compressed (e.g. skipped on a lock timeout, or reloaded while the product was excluded), at
-# most this many chunks per sweep.  Chunks overlapping a pending refresh request are left to the refresh path.
+# most this many chunks per dataset per sweep.  Chunks overlapping a pending refresh request are left to the
+# refresh path.
 DEFAULT_RECOMPRESS_SWEEP_INTERVAL = timedelta(minutes=15)
 DEFAULT_RECOMPRESS_SWEEP_MAX_CHUNKS = 20
 
@@ -243,7 +244,7 @@ class CaggRefresher:
 
     def sweep_partially_compressed_chunks(self) -> int:
         """
-        Recompress up to recompress_sweep_max_chunks partially-compressed chunks of the datasets of non-excluded
+        Recompress up to recompress_sweep_max_chunks partially-compressed chunks of each dataset of the non-excluded
         RECOMPRESS_AFTER_RELOAD products, skipping chunks overlapping a pending refresh request (the refresh path will
         recompress them, and their reload may still be in progress) and datasets held by another refresher.
         Returns the number of chunks recompressed.
@@ -275,14 +276,11 @@ class CaggRefresher:
 
         recompressed_count = 0
         for table_name, chunks in candidates_by_table.items():
-            budget = self.recompress_sweep_max_chunks - recompressed_count
-            if budget <= 0:
-                break
             with dataset_refresh_lock(table_name) as (acquired, _):
                 if not acquired:
                     log.debug(f'Recompression sweep: {table_name} is held by another refresher - skipping')
                     continue
-                for chunk in chunks[:budget]:
+                for chunk in chunks[:self.recompress_sweep_max_chunks]:
                     log.info(f'Recompression sweep: recompressing {chunk.schema}.{chunk.name} of {table_name}')
                     try:
                         recompress_chunk(chunk.schema, chunk.name)
