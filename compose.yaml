@@ -22,7 +22,7 @@ x-mango-ingest-worker-base: &mango-ingest-worker-base
       condition: service_completed_successfully
   networks:
     - mango-backend
-  restart: 'always'
+  restart: 'unless-stopped'
   volumes:
     - $DATA_ROOT:/data
     - ${OFFRED_METADATA_FILEPATH}:/sensitive/offred_fields_metadata.json:ro
@@ -39,7 +39,7 @@ services:
         condition: service_completed_successfully
     networks:
       - mango-backend
-    restart: 'always'
+    restart: 'unless-stopped'
     ports:
       - 8000:8000
     environment:
@@ -66,13 +66,15 @@ services:
       timeout: 10s
     networks:
       - mango-backend
-    restart: always
+    restart: unless-stopped
     ports:
       - 5432:5432
     environment:
       - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_INITDB_ARGS=--data-checksums
     volumes:
       - $TSDB_PERSIST_ROOT:/home/postgres/pgdata/data
+      - ./020_masschange_settings.sh:/docker-entrypoint-initdb.d/020_masschange_settings.sh:ro
   mango-crawler:
     build: .
     depends_on:
@@ -82,7 +84,7 @@ services:
         condition: service_completed_successfully
     networks:
       - mango-backend
-    restart: 'always'
+    restart: 'unless-stopped'
     environment:
       - DATA_ROOT=/data
       - SOURCE_DATA_ROOT_SUBPATH
