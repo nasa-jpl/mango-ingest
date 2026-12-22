@@ -7,6 +7,7 @@ from typing import Set, Type, Dict, Collection, Union, Mapping
 
 import psycopg2
 
+from masschange.ingest.overwritebehaviours import ReaderOverwriteBehavior
 from masschange.missions import Mission, Missions
 from masschange.dataproducts.dataproductfield import DataProductField, \
     TimeSeriesDataProductTimestampField, TimeSeriesDataProductLocationLookupField
@@ -31,6 +32,16 @@ class DataProduct(ABC):
 
     TIMESTAMP_COLUMN_NAME = 'timestamp'  # must be considered reserved
     LOCATION_COLUMN_NAME = 'location'  # must be considered reserved, and is treated differently when selecting/formatting
+
+    # Reject rows whose timestamp predates the mission launch or is more than one day in the future.
+    # Only needed for products (like OFFRED) where GPS-epoch decoding errors produce 1980-01-06 timestamps
+    # that corrupt cagg invalidation ranges.  Other products may have legitimate pre-launch rows.
+    REJECT_OUT_OF_RANGE_TIMESTAMPS: bool = False
+
+    # Have the cagg refresher recompress chunks left partially compressed by a reload (DELETE + COPY into a compressed
+    # hypertable), once per chunk over the windows it refreshes (see db/data/compression.py).
+    # Only needed for products that use columnstore compression.
+    RECOMPRESS_AFTER_RELOAD: bool = False
 
     @classmethod
     def get_full_id(cls) -> str:
@@ -201,6 +212,22 @@ class DataProduct(ABC):
         Must be defined in every subclass.
         """
         pass
+
+    @classmethod
+    def get_index_sql(cls, table_name: str) -> str:
+        """Return SQL to create indexes for this dataset's table. Override in subclasses for non-default indexes."""
+        indexable = [f.name for f in cls.get_available_fields() if f.is_channel_id_column]
+        if cls.get_reader().OVERWRITE_BEHAVIOR is ReaderOverwriteBehavior.OVERWRITE_ROWS_WITH_MATCHING_SRC_FNAME:
+            indexable.append(cls.get_reader().SOURCE_FILE_COLUMN_NAME)
+        return ''.join(
+            f'\ncreate index {table_name}_{col}_idx on {table_name} ({col});'
+            for col in indexable
+        )
+
+    @classmethod
+    def get_post_hypertable_sql(cls, table_name: str) -> str | None:
+        """Return SQL to run after hypertable creation and chunk interval setup, or None. Override in subclasses."""
+        return None
 
     @classmethod
     @abstractmethod

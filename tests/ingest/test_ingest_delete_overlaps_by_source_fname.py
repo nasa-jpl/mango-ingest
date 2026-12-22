@@ -1,11 +1,16 @@
 import os
+import shutil
+import tempfile
 import unittest
 from tests.ingest.base import IngestTestCaseBase
 from datetime import datetime, timezone, timedelta
 
 from masschange.dataproducts.implementations.gracefo.offred.offred import GraceFOOffredDataProduct
 from masschange.ingest.executor.datafilereaders.gracefo.offred.offred import GraceFOOffredDataFileReader
-from masschange.ingest.executor.ingest import ingest_file_to_db
+from masschange.db.conn import get_db_cursor
+from masschange.ingest.executor.ingest import ingest_file_to_db, delete_overlapping_data_by_source_fname, \
+    SOURCE_FILE_RELOAD_ADVISORY_LOCK_NAMESPACE
+from masschange.utils.timespan import TimeSpan
 from masschange.dataproducts.datasetversion import DatasetVersion
 from masschange.dataproducts.datasetfactory import DatasetFactory
 
@@ -77,6 +82,56 @@ class DataOverwriteByFileNameIngestTestCase(IngestTestCaseBase):
 
         self.assertEqual(previous_record_count * 2, current_record_count)
         self.assertEqual(self.expected_record_count, current_record_count)
+
+    def test_files_differing_only_in_start_and_end_times_are_kept_apart(self):
+        # Files whose names differ only in fields the source file id once omitted (the 4-digit field and the start/end
+        # times) shared an id, so loading the second deleted the first's rows.  Same content, so the rows double.
+        temp_dir = tempfile.mkdtemp()
+        try:
+            renamed_files = [os.path.join(temp_dir, name) for name in
+                             ['GF1_CX_777777_YYY_4_777777777_7777_22152062134_22152083936.out',
+                              'GF1_CX_777777_YYY_4_777777777_7777_22152083936_22152110000.out']]
+            for renamed_file in renamed_files:
+                shutil.copy(self.data_file1, renamed_file)
+
+            ingest_file_to_db(self.product, renamed_files[0])
+            single_file_record_count = len(self._select_all())
+            ingest_file_to_db(self.product, renamed_files[1])
+            ingest_file_to_db(self.product, renamed_files[0])  # a reload replaces only its own rows
+
+            rows = self._select_all()
+            self.assertEqual(single_file_record_count * 2, len(rows))
+            with get_db_cursor() as cur:
+                cur.execute(f'SELECT DISTINCT source_file_name FROM {self.dataset.get_table_name()}')
+                stored_ids = {row[0] for row in cur.fetchall()}
+            self.assertEqual({os.path.splitext(os.path.basename(f))[0] for f in renamed_files}, stored_ids)
+        finally:
+            shutil.rmtree(temp_dir)
+
+    def test_reload_holds_per_file_lock_until_transaction_end(self):
+        # Two concurrent loads of one file must not interleave (both would delete, then both insert)
+        ingest_file_to_db(self.product, self.data_file1)
+        span = TimeSpan(begin=datetime(2000, 1, 1, tzinfo=timezone.utc), end=datetime(2999, 1, 1, tzinfo=timezone.utc))
+        lock_name = f'{self.dataset.get_table_name()}:{self.product.get_reader().get_source_file_id(self.data_file1)}'
+        try_lock_sql = 'SELECT pg_try_advisory_xact_lock(%s, hashtext(%s))'
+        lock_params = (SOURCE_FILE_RELOAD_ADVISORY_LOCK_NAMESPACE, lock_name)
+
+        with get_db_cursor() as cur:
+            delete_overlapping_data_by_source_fname(self.dataset, os.path.basename(self.data_file1), span, cur=cur)
+            with get_db_cursor() as other_cur:
+                other_cur.execute(try_lock_sql, lock_params)
+                self.assertFalse(other_cur.fetchone()[0], 'a concurrent load of the same file was not blocked')
+                other_cur.execute(try_lock_sql, (SOURCE_FILE_RELOAD_ADVISORY_LOCK_NAMESPACE, lock_name + '_other'))
+                self.assertTrue(other_cur.fetchone()[0], 'a load of a different file was blocked')
+
+        with get_db_cursor() as other_cur:
+            other_cur.execute(try_lock_sql, lock_params)
+            self.assertTrue(other_cur.fetchone()[0], 'the lock outlived the transaction')
+
+    def _select_all(self):
+        return self.dataset.select(datetime(2000, 1, 1, tzinfo=timezone.utc), datetime(2999, 1, 1, tzinfo=timezone.utc),
+                                   aggregation_level=0, limit_data_span=False)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -9,6 +9,16 @@ from retry import retry
 _pool: psycopg2.pool.ThreadedConnectionPool | None = None
 _pool_lock = threading.Lock()
 
+# Have the server probe idle connections, so that it ends the session of a client which vanished without closing its
+# connection (e.g. a stopped container whose network was removed) after ~2min.  Under the usual OS default of over 2h,
+# such a session holds its transaction and locks meanwhile, e.g. an interrupted load's COPY blocks any retry of its file.
+_SERVER_SESSION_OPTIONS = ' '.join([
+    '-c timezone=UTC',
+    '-c tcp_keepalives_idle=60',
+    '-c tcp_keepalives_interval=10',
+    '-c tcp_keepalives_count=6',
+])
+
 
 def get_conn_pool() -> psycopg2.pool.ThreadedConnectionPool:
     """ Obtain a connection pool as a singleton"""
@@ -27,7 +37,8 @@ def _instantiate_conn_pool() -> psycopg2.pool.ThreadedConnectionPool:
         user=os.environ['TSDB_USER'],
         password=os.environ['TSDB_PASSWORD'],
         minconn=4,  # arbitrarily chosen for the time being
-        maxconn=32  # arbitrarily chosen for the time being
+        maxconn=32,  # arbitrarily chosen for the time being
+        options=_SERVER_SESSION_OPTIONS
     )
 
 
@@ -63,7 +74,8 @@ def get_db_connection(without_db: bool = False):
         user = os.environ['TSDB_USER']
         password = os.environ['TSDB_PASSWORD']
 
-        return psycopg2.connect(database=None, user=user, password=password, host=host, port=port)
+        return psycopg2.connect(database=None, user=user, password=password, host=host, port=port,
+                                options=_SERVER_SESSION_OPTIONS)
     else:
         return _getconn_with_backoff(get_conn_pool())
 
@@ -98,8 +110,24 @@ def get_db_cursor(autocommit: bool = False, **kwargs):
     #     else
     #         raise Exception(e.pgcode)
     except Exception:
-        conn.rollback()
+        if not conn.closed:
+            conn.rollback()
         raise
 
     finally:
-        pool.putconn(conn)
+        _return_conn_to_pool(pool, conn, autocommit)
+
+
+def _return_conn_to_pool(pool: psycopg2.pool.ThreadedConnectionPool, conn, autocommit: bool) -> None:
+    """
+    Return conn to the pool in its default (transactional) state.  autocommit is a property of the connection, so if it
+    were left set, a later get_db_cursor() caller expecting a transaction would silently get one commit per statement.
+    A connection which cannot be reset (e.g. the server closed it) is discarded rather than pooled.
+    """
+    discard = bool(conn.closed)
+    if autocommit and not discard:
+        try:
+            conn.autocommit = False
+        except psycopg2.Error:
+            discard = True
+    pool.putconn(conn, close=discard)
