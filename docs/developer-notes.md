@@ -18,6 +18,7 @@ hashes below name those squashed commits. The unsquashed history, with each fix 
 | `bd86dc9` | Missing `@classmethod`s | `57456cf` |
 | `4a0db4a` | Per-dataset chunk budget for the recompression sweep | `e45a637` |
 | `c4ef0d3` | AC11A dataset test; dataset test coverage check | `16cd8e5`, `d8e839f` |
+| `43db7f0` | Server-side keepalives; log before the source-file lock | none (made on the squashed branch) |
 
 Contents:
 1. [Cagg refresh windows split at non-bucket edges](#1-cagg-refresh-windows-split-at-non-bucket-edges)
@@ -222,6 +223,22 @@ Tracked in `pending-work/offred-source-file-id-bug.md` rather than in the punchl
   `(table, file id)`. Two loads of the same file can no longer interleave.
 - **Historical rows keep the old ids** until the migration in `pending-work/deferred-fixes-plan.md` (item 1). Until
   then, reloading a historically-ingested OFFRED file duplicates its rows.
+
+### Sessions of vanished clients (`43db7f0`)
+
+- **Restarted OFFRED workers hung for 10+ minutes**, apparently in the cagg check (seen on the test database,
+  2026-12-22). They were in fact waiting for the per-source-file reload lock, held by the previous workers' sessions.
+  Those were still waiting (`ClientRead`) for `COPY` data from clients which had been stopped mid-load. The likely
+  reason is that the containers' network went away before the server was told that the connections had closed.
+  - **Fix:** `db/conn.py` sets server-side TCP keepalives (60s idle, then 6 probes 10s apart) on every connection, so
+    the server should end such a session after ~2min, rolling back its load. The usual Linux default is over 2h.
+    `client_connection_check_interval` does not help here: it only applies while a query is executing, not while the
+    server waits for client data, and it cannot detect a client which vanished without closing its connection.
+  - **Fix:** workers log `Replacing any existing data from ...` before waiting for the lock.
+  - **Not tested:** the tests check that the settings take effect, but do not simulate a vanished client.
+- **To diagnose a hang like this**, look for sessions with a non-empty `pg_blocking_pids(pid)` in `pg_stat_activity`. A
+  blocker whose `backend_start` predates the restart, and whose client is gone, can be ended with
+  `pg_terminate_backend(pid)`: the load is a single transaction, so it rolls back cleanly.
 
 ### Product definitions (`bd86dc9`)
 
