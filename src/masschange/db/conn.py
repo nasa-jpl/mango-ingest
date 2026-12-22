@@ -9,6 +9,16 @@ from retry import retry
 _pool: psycopg2.pool.ThreadedConnectionPool | None = None
 _pool_lock = threading.Lock()
 
+# Have the server probe idle connections, so that it ends the session of a client which vanished without closing its
+# connection (e.g. a stopped container whose network was removed) after ~2min.  Under the usual OS default of over 2h,
+# such a session holds its transaction and locks meanwhile, e.g. an interrupted load's COPY blocks any retry of its file.
+_SERVER_SESSION_OPTIONS = ' '.join([
+    '-c timezone=UTC',
+    '-c tcp_keepalives_idle=60',
+    '-c tcp_keepalives_interval=10',
+    '-c tcp_keepalives_count=6',
+])
+
 
 def get_conn_pool() -> psycopg2.pool.ThreadedConnectionPool:
     """ Obtain a connection pool as a singleton"""
@@ -28,7 +38,7 @@ def _instantiate_conn_pool() -> psycopg2.pool.ThreadedConnectionPool:
         password=os.environ['TSDB_PASSWORD'],
         minconn=4,  # arbitrarily chosen for the time being
         maxconn=32,  # arbitrarily chosen for the time being
-        options="-c timezone=UTC"
+        options=_SERVER_SESSION_OPTIONS
     )
 
 
@@ -65,7 +75,7 @@ def get_db_connection(without_db: bool = False):
         password = os.environ['TSDB_PASSWORD']
 
         return psycopg2.connect(database=None, user=user, password=password, host=host, port=port,
-                                options="-c timezone=UTC")
+                                options=_SERVER_SESSION_OPTIONS)
     else:
         return _getconn_with_backoff(get_conn_pool())
 

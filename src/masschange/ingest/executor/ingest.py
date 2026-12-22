@@ -178,6 +178,8 @@ def delete_overlapping_data_by_source_fname(dataset: Dataset, source_file_name: 
         # Serialise loads of the same source file: without this, two concurrent loads of one file (e.g. a re-crawl)
         # would each delete before the other's rows are visible, then both insert, duplicating its rows.  The lock is
         # held until the caller's transaction (which also loads the replacement rows) ends.
+        log.info(f'Replacing any existing data from {source_file_name} in {table_name} '
+                 f'(waits for any other load of this file)')
         cur.execute("SELECT pg_advisory_xact_lock(%(namespace)s, hashtext(%(lock_name)s));",
                     {'namespace': SOURCE_FILE_RELOAD_ADVISORY_LOCK_NAMESPACE,
                      'lock_name': f'{table_name}:{source_file_name_id}'})
