@@ -179,8 +179,32 @@ class OffredFileReader(AsciiDataFileReader):
         # number of rows in the output recarray
         nrows_out = nrows_in * num_data_columns
 
+        # pcf_name of each data column: we don't use the input column name directly because the
+        # AsciiDataFileReaderColumn constructor converts names to lower case, and the pcf_name prefix should be upper case
+        pcf_names = [cls._get_pcf_name(col_def.name) for col_def in datafile_column_defs[4:]]
+
+        # extract units from the metadata file only for .en fields present in the file
+        en_fields = [(col.name).split('.')[0] for col in datafile_column_defs[4:] if '.en' in col.name]
+        unit_dict = cls.get_units_dict(en_fields)
+
+        fname_id = cls.get_source_file_id(filename)
+
+        # Size the derived string columns to this file's values, since a fixed-width numpy string column silently
+        # truncates longer values (which once merged distinct pcf_names and source file ids).  Values too long for
+        # their table column then fail the COPY loudly rather than being truncated.
+        str_widths = {
+            cls.SOURCE_FILE_COLUMN_NAME: len(fname_id),
+            cls.col_name_pcf_name: max(map(len, pcf_names), default=0),
+            cls.col_name_unit: max((len(str(unit)) for unit in unit_dict.values()), default=0),
+        }
+
+        def _output_dtype(col) -> np.dtype:
+            if col.name in str_widths:
+                return np.dtype(f'U{max(1, str_widths[col.name])}')
+            return col.np_dtype
+
         # create recaray to hold output data
-        data_rec = np.recarray(nrows_out, dtype=np.dtype([(col.name, col.np_dtype)
+        data_rec = np.recarray(nrows_out, dtype=np.dtype([(col.name, _output_dtype(col))
                     for col in cls.get_input_column_defs()] + [(cls.TIMESTAMP_COLUMN_NAME,  'datetime64[ms]')]))
 
         # calculate timestamps
@@ -195,10 +219,6 @@ class OffredFileReader(AsciiDataFileReader):
         data_rec[cls.col_name_float] = None
         data_rec[cls.col_name_str] = ''
         data_rec[cls.col_name_unit] = ''
-
-        # extract units from the metadata file only for .en fields present in the file
-        en_fields = [(col.name).split('.')[0] for col in datafile_column_defs[4:] if '.en' in col.name]
-        unit_dict = cls.get_units_dict(en_fields)
 
         # populate nullable columns
         for idx, col_def in enumerate([col for col in datafile_column_defs[4:]]):
@@ -222,20 +242,14 @@ class OffredFileReader(AsciiDataFileReader):
 
             data_rec[out_col_name][start_row:end_row] = col_values
 
-            # we don't use input_col_name directly for pcf_name because
-            # AsciiDataFileReaderColumn constructor converts names to lower case
+            data_rec[cls.col_name_pcf_name][start_row:end_row] = pcf_names[idx]
 
-            # pcf_name prefix should be upper case
             pcf_prefix = col_def.name.split('.')[0]
-            pcf_ext = col_def.name.split('.')[1]
-
-            data_rec[cls.col_name_pcf_name][start_row:end_row] = '.'.join([pcf_prefix.upper(), pcf_ext])
 
             # units only make sense for .en fields
             if pcf_prefix in en_fields:
                 data_rec[cls.col_name_unit][start_row:end_row] = unit_dict[pcf_prefix.upper()]
 
-        fname_id = cls.get_source_file_id(filename)
         data_rec[cls.SOURCE_FILE_COLUMN_NAME][:] = fname_id
         return data_rec
 
@@ -403,9 +417,17 @@ class OffredFileReader(AsciiDataFileReader):
         return DatasetVersion("00")
 
     @classmethod
+    def _get_pcf_name(cls, input_column_name: str) -> str:
+        """Return the pcf_name of an input data column: its name, with the prefix (before the '.') upper-cased"""
+        pcf_prefix, pcf_ext = input_column_name.split('.')[0:2]
+        return '.'.join([pcf_prefix.upper(), pcf_ext])
+
+    @classmethod
     def get_source_file_id(cls, source_file_name: str) -> str:
         """
-        Returns string to be stored in the DB table that identifies source file.
-        Child class could overwrite this method to make the string shorter to save space.
+        Returns the string stored in the DB table to identify the source file: its basename without the extension.
+        This must identify the individual file, since a reload deletes every row with this id within the file's time
+        window.  (It was formerly an abbreviation of the basename which omitted, among others, the file's start and end
+        times, so distinct files shared an id and reloading one deleted the others' rows.)
         """
-        return os.path.basename(source_file_name)[7:29].replace('_','')
+        return os.path.splitext(os.path.basename(source_file_name))[0]
