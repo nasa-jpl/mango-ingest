@@ -1,4 +1,9 @@
+import re
 from typing import Union
+
+# Version ids are interpolated into SQL table/view names, so they must be restricted to characters which are safe in an
+# unquoted Postgres identifier.  Ingested versions are currently always two digits (e.g. "04").
+_VALID_VERSION_PATTERN = re.compile(r'[A-Za-z0-9]+')
 
 
 class DatasetVersion:
@@ -6,8 +11,11 @@ class DatasetVersion:
 
     def __init__(self, value: Union[int, str, None]):
         """TODO: Remove None support once legacy support is no longer needed"""
-        if not any(isinstance(value, accepted_type) for accepted_type in [int, str, None]):
+        if value is not None and not isinstance(value, (int, str)):
             raise ValueError(f'arg "value" must be of type int or str (got {type(value)})')
+
+        if value is not None and not _VALID_VERSION_PATTERN.fullmatch(str(value)):
+            raise ValueError(f'version id must be alphanumeric (got {str(value)!r})')
 
         self._value = str(value) if value is not None else None
 

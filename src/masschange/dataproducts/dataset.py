@@ -2,7 +2,7 @@ import logging
 import psycopg2
 from psycopg2 import extras
 from typing import List, Iterable
-from psycopg2.sql import SQL
+from psycopg2.sql import SQL, Identifier
 from collections.abc import Collection, Mapping, Set
 from typing import Dict
 from masschange.dataproducts.dataproduct import DataProduct
@@ -253,11 +253,12 @@ class Dataset:
             parameters = prepare_where_clause_parameters(from_dt, to_dt, filters)
             conditions = prepare_where_clause_conditions(self.product.TIMESTAMP_COLUMN_NAME, filters)
             where_clause = SQL(' AND ').join(conditions).as_string(cur.connection)
+            quoted_table_name = Identifier(table_name).as_string(cur.connection)
 
             try:
                 sql = f"""
                     SELECT {select_columns_clause}
-                    FROM {table_name}
+                    FROM {quoted_table_name}
                     WHERE {where_clause}
                     ORDER BY {self.product.TIMESTAMP_COLUMN_NAME}
                     """
