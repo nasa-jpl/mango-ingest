@@ -10,16 +10,16 @@ hashes below name those squashed commits. The unsquashed history, with each fix 
 
 | Squashed commit | Subject | Unsquashed commits |
 | --- | --- | --- |
-| `f40d99d` | OFFRED columnstore compression and table configuration hooks | `c119790`, `f0e9d51`, `2b01ddb`, `d311e5f` (part) |
-| `0aad949` | Cagg refresher service, with its pre-merge fixes and tests | `0e5cf97`, `aad11e5`, `b2d5a4c`, `5ad04d9`, `d311e5f` (part), `21fc85f`, `5bd9368`, `fe94f8e`, `6b1f5cc` (part), `72a0625`, `a125409`, `bc06475`, `51808a7`, `26a6a63`, `6665a34`, `8382d7f`, `357b9b0` |
-| `0310824` | Load-scoped decompression limit; OFFRED timestamp rejection (since reverted) | `02a9637`, `f923466`, `802b9a0`, `6b1f5cc` (part) |
-| `33f5ce5` | Recompression of reloaded chunks, in the refresher | `24dab09`, `77207cb`, `0f7b0aa`, `6201942`, `2d629c0`, `01c75fe` |
-| `59582f8` | OFFRED source file id; no truncated columns | `6995464` |
-| `bd86dc9` | Missing `@classmethod`s | `57456cf` |
-| `4a0db4a` | Per-dataset chunk budget for the recompression sweep | `e45a637` |
-| `c4ef0d3` | AC11A dataset test; dataset test coverage check | `16cd8e5`, `d8e839f` |
-| `43db7f0` | Server-side keepalives; log before the source-file lock | none (made on the squashed branch) |
-| (follows `43db7f0`) | Revert of the OFFRED timestamp rejection and `Mission.launch_date` | none (made on the squashed branch) |
+| `2ca82d2` | OFFRED columnstore compression and table configuration hooks | `c119790`, `f0e9d51`, `2b01ddb`, `d311e5f` (part) |
+| `183f48c` | Cagg refresher service, with its pre-merge fixes and tests | `0e5cf97`, `aad11e5`, `b2d5a4c`, `5ad04d9`, `d311e5f` (part), `21fc85f`, `5bd9368`, `fe94f8e`, `6b1f5cc` (part), `72a0625`, `a125409`, `bc06475`, `51808a7`, `26a6a63`, `6665a34`, `8382d7f`, `357b9b0` |
+| `bd50099` | Load-scoped decompression limit; OFFRED timestamp rejection (since reverted) | `02a9637`, `f923466`, `802b9a0`, `6b1f5cc` (part) |
+| `a0d6e91` | Recompression of reloaded chunks, in the refresher | `24dab09`, `77207cb`, `0f7b0aa`, `6201942`, `2d629c0`, `01c75fe` |
+| `1f594dd` | OFFRED source file id; no truncated columns (also merged to `develop` as `842e48b`, PR #365) | `6995464` |
+| `42543d8` | Missing `@classmethod`s (merged to `develop` via PR #366; not a commit of this branch) | `57456cf` |
+| `009d9c6` | Per-dataset chunk budget for the recompression sweep | `e45a637` |
+| `0d07add` | AC11A dataset test; dataset test coverage check | `16cd8e5`, `d8e839f` |
+| `372fa2e` | Server-side keepalives; log before the source-file lock | none (made on the squashed branch) |
+| `21574b3` | Revert of the OFFRED timestamp rejection and `Mission.launch_date` | none (made on the squashed branch) |
 
 Contents:
 1. [Cagg refresh windows split at non-bucket edges](#1-cagg-refresh-windows-split-at-non-bucket-edges)
@@ -29,7 +29,7 @@ Contents:
 
 ## 1. Cagg refresh windows split at non-bucket edges
 
-**Status:** found in pre-merge review of the refresher, and fixed before merging, with tests (all in `0aad949`).
+**Status:** found in pre-merge review of the refresher, and fixed before merging, with tests (all in `183f48c`).
 **Code:** `src/masschange/db/data/caggs.py`, `get_level_refresh_spans()` and `_floor_to_bucket()`.
 
 ### Background: what a refresh materialises
@@ -85,7 +85,7 @@ select count(*) from t_split_c;  -- 9, not 10: the 04:00 bucket is missing
 
 ### The fix
 
-Both parts are in `0aad949`.
+Both parts are in `183f48c`.
 
 **Snap internal boundaries to bucket edges.** Each internal boundary is now floored to a bucket edge with
 `_floor_to_bucket()`, and each piece starts exactly where the previous one ended, so pieces stay contiguous. The first
@@ -161,7 +161,7 @@ levels needs months of data, and the tests would take hours (see the next point)
   in `tests/caggrefresh/test_refresher.py`). The code itself never refreshes with NULL bounds
   (`_refresh_continuous_aggregate()`).
 - **Session timezone must be UTC.** Refresh windows and DELETE bounds are computed from naive UTC timestamps in Python,
-  and naive timestamps are COPYed into `timestamptz` columns. Pooled connections force `timezone=UTC` (`0aad949`). Keep
+  and naive timestamps are COPYed into `timestamptz` columns. Pooled connections force `timezone=UTC` (`183f48c`). Keep
   that option if you change `db/conn.py`.
 
 ---
@@ -177,34 +177,34 @@ the Commit column names that commit.
 
 | Commit | Defect | Fix |
 | --- | --- | --- |
-| `0aad949` | psycopg2 raises `OperationalError` for resource limits (`temp_file_limit`, out of memory, disk full) and statement cancellation as well as for lost connections. All were treated as "database unavailable", which skipped `record_failure`, so a dataset failing that way was retried every pass, forever, and starved the datasets behind it. | Only connection loss (SQLSTATE class 08, no SQLSTATE, closed connection) and server shutdown (57P01-3) are re-raised; anything else records a failure and backs off (`_is_database_unavailable()`). |
-| `0aad949` | `claim()` took every pending request of a dataset, and the refresher refreshed all levels over the whole merged backlog before moving on. A large backlog (OFFRED catch-up, or the full-span request after cagg regeneration) held back every other product's caggs for hours, and a crash mid-cascade discarded the whole claim. | Each pass claims the oldest requests within a span budget (`CAGG_REFRESH_MAX_SPAN_HOURS_PER_PASS`, default 6 h) and a count (1000), splitting an oversized request and leaving the remainder pending with its backoff state. Datasets take turns. See section 1 for the interaction with window splitting. |
-| `0aad949` | `run(loop_forever=False)` slept and retried on any error, and only checked `loop_forever` after a successful pass, so a persistent error made the one-shot refresher (the CLI default, and the tests) loop forever. | One-shot runs re-raise; only the `--loop` service retries. |
-| `0aad949` | The first version of the punchlist's LIKE-escaping fix (item 9) left the `_` separator between table name and cagg suffix unescaped in `get_extant_continuous_aggregates`. The pattern then also matched the caggs of a dataset whose table name extends this one by a character, which could trigger needless cagg regeneration that drops that dataset's caggs. | One shared, fully escaped pattern: `caggs.cagg_name_like_pattern()`. |
+| `183f48c` | psycopg2 raises `OperationalError` for resource limits (`temp_file_limit`, out of memory, disk full) and statement cancellation as well as for lost connections. All were treated as "database unavailable", which skipped `record_failure`, so a dataset failing that way was retried every pass, forever, and starved the datasets behind it. | Only connection loss (SQLSTATE class 08, no SQLSTATE, closed connection) and server shutdown (57P01-3) are re-raised; anything else records a failure and backs off (`_is_database_unavailable()`). |
+| `183f48c` | `claim()` took every pending request of a dataset, and the refresher refreshed all levels over the whole merged backlog before moving on. A large backlog (OFFRED catch-up, or the full-span request after cagg regeneration) held back every other product's caggs for hours, and a crash mid-cascade discarded the whole claim. | Each pass claims the oldest requests within a span budget (`CAGG_REFRESH_MAX_SPAN_HOURS_PER_PASS`, default 6 h) and a count (1000), splitting an oversized request and leaving the remainder pending with its backoff state. Datasets take turns. See section 1 for the interaction with window splitting. |
+| `183f48c` | `run(loop_forever=False)` slept and retried on any error, and only checked `loop_forever` after a successful pass, so a persistent error made the one-shot refresher (the CLI default, and the tests) loop forever. | One-shot runs re-raise; only the `--loop` service retries. |
+| `183f48c` | The first version of the punchlist's LIKE-escaping fix (item 9) left the `_` separator between table name and cagg suffix unescaped in `get_extant_continuous_aggregates`. The pattern then also matched the caggs of a dataset whose table name extends this one by a character, which could trigger needless cagg regeneration that drops that dataset's caggs. | One shared, fully escaped pattern: `caggs.cagg_name_like_pattern()`. |
 
 ### Ingest
 
 | Commit | Defect | Fix |
 | --- | --- | --- |
-| `0aad949` | Every ingest transaction enqueues a cagg refresh request, but only `mango-ensure` created `_cagg_refresh_requests`. The standalone ingest CLI and executor workers therefore failed every file against a database not yet ensured by the new code. | Ingest entry points (CLI, `IngestManager`) ensure the table. |
-| `33f5ce5` | `_timescaledb_catalog.chunk` has no `schema_name`/`table_name` in TimescaleDB 2.31 (production's version), so post-reload chunk selection failed with `UndefinedColumn`. | Join the catalog on `relid` (`format('%I.%I', schema, name)::regclass`). |
-| `33f5ce5` | The post-reload chunk-selection query ran outside its try/except, after the ingest transaction had committed. A failure there reported a successfully loaded file as failed and skipped `update_metadata`. | Selection made best-effort. Recompression has since moved out of ingest into the refresher (same commit), keeping the best-effort behaviour (`compression.recompress_reloaded_chunks()`). |
-| `33f5ce5` | The 30 s `lock_timeout` was `SET LOCAL` in the `compress_chunk` transaction only. The `REINDEX` on its own autocommit connection could therefore wait indefinitely behind another worker's reload of the same chunk, blocking every later writer and index reader of that chunk. | Session-level `lock_timeout` for VACUUM/REINDEX, reset before the connection returns to the pool. Kept in `compression.recompress_chunk()`. |
+| `183f48c` | Every ingest transaction enqueues a cagg refresh request, but only `mango-ensure` created `_cagg_refresh_requests`. The standalone ingest CLI and executor workers therefore failed every file against a database not yet ensured by the new code. | Ingest entry points (CLI, `IngestManager`) ensure the table. |
+| `a0d6e91` | `_timescaledb_catalog.chunk` has no `schema_name`/`table_name` in TimescaleDB 2.31 (production's version), so post-reload chunk selection failed with `UndefinedColumn`. | Join the catalog on `relid` (`format('%I.%I', schema, name)::regclass`). |
+| `a0d6e91` | The post-reload chunk-selection query ran outside its try/except, after the ingest transaction had committed. A failure there reported a successfully loaded file as failed and skipped `update_metadata`. | Selection made best-effort. Recompression has since moved out of ingest into the refresher (same commit), keeping the best-effort behaviour (`compression.recompress_reloaded_chunks()`). |
+| `a0d6e91` | The 30 s `lock_timeout` was `SET LOCAL` in the `compress_chunk` transaction only. The `REINDEX` on its own autocommit connection could therefore wait indefinitely behind another worker's reload of the same chunk, blocking every later writer and index reader of that chunk. | Session-level `lock_timeout` for VACUUM/REINDEX, reset before the connection returns to the pool. Kept in `compression.recompress_chunk()`. |
 
 ### Recompression design changes (performance, beyond punchlist item 5)
 
-- **`33f5ce5`: recompress once per chunk, in the refresher.** Ingest used to recompress, VACUUM and REINDEX every
+- **`a0d6e91`: recompress once per chunk, in the refresher.** Ingest used to recompress, VACUUM and REINDEX every
   partially-compressed chunk it touched after **each file**. OFFRED files overlap in time and its chunks are 3 h, so one
   chunk was rebuilt once per file, on the ingest path. Recompression now lives in `db/data/compression.py`. The cagg
   refresher runs it after each successful refresh of a `RECOMPRESS_AFTER_RELOAD` product, once per partially-compressed
   chunk overlapping the claimed windows, under the per-dataset lock. It is still best-effort, with 30 s lock timeouts.
-- **`33f5ce5`: periodic sweep for partially-compressed chunks.** That path can miss chunks: one skipped on a lock
+- **`a0d6e91`: periodic sweep for partially-compressed chunks.** That path can miss chunks: one skipped on a lock
   timeout, a refresher crash after `complete()`, or a reload while the product was excluded from refresh. When idle, at
   most every `CAGG_REFRESH_RECOMPRESS_SWEEP_MINUTES` (default 15; 0 disables), the refresher finds such chunks in the
   catalog and recompresses up to `CAGG_REFRESH_RECOMPRESS_SWEEP_MAX_CHUNKS` (default 20) of them per dataset. Chunks
   overlapping a pending refresh request are left to the refresh path.
 
-### OFFRED source file identity (`59582f8`)
+### OFFRED source file identity (`1f594dd`)
 
 Tracked in `pending-work/offred-source-file-id-bug.md` rather than in the punchlist.
 
@@ -225,7 +225,7 @@ Tracked in `pending-work/offred-source-file-id-bug.md` rather than in the punchl
 - **Historical rows keep the old ids** until the migration in `pending-work/deferred-fixes-plan.md` (item 1). Until
   then, reloading a historically-ingested OFFRED file duplicates its rows.
 
-### Sessions of vanished clients (`43db7f0`)
+### Sessions of vanished clients (`372fa2e`)
 
 - **Restarted OFFRED workers hung for 10+ minutes**, apparently in the cagg check (seen on the test database,
   2026-12-22). They were in fact waiting for the per-source-file reload lock, held by the previous workers' sessions.
@@ -241,7 +241,7 @@ Tracked in `pending-work/offred-source-file-id-bug.md` rather than in the punchl
   blocker whose `backend_start` predates the restart, and whose client is gone, can be ended with
   `pg_terminate_backend(pid)`: the load is a single transaction, so it rolls back cleanly.
 
-### Product definitions (`bd86dc9`)
+### Product definitions (`42543d8`)
 
 - `TimeSeriesDataProduct.get_cagg_bucket_interval()` and the OFFRED override of `get_chunk_time_interval()` took `cls`
   but lacked `@classmethod`. They worked only when called on a product instance (as all current callers do) and raised
@@ -251,5 +251,5 @@ Tracked in `pending-work/offred-source-file-id-bug.md` rather than in the punchl
 
 ### Test suite
 
-- **`0aad949`:** the end-to-end refresher test verified completeness with NULL-bounded refreshes, which took ~45 s of
+- **`183f48c`:** the end-to-end refresher test verified completeness with NULL-bounded refreshes, which took ~45 s of
   the suite's ~70 s (see section 1). It now refreshes over the data's extent instead. The full suite runs in ~35 s.

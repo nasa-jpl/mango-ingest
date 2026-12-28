@@ -1,6 +1,6 @@
 # Bug: OFFRED `source_file_name` is truncated, so distinct files share one id
 
-**Status (19 December 2026):** fixed in code by `59582f8` (id = full basename without extension; `pcf_name`/`unit`/`source_file_name` no longer truncated; reload DELETE parameterised and serialised per file). Historical data keeps the old ids until the migration in `pending-work/deferred-fixes-plan.md` (items 1-2); `value_str` truncation is item 3 there. The rest of this note is the original report, kept for context.
+**Status (19 December 2026):** fixed in code by `1f594dd` (id = full basename without extension; `pcf_name`/`unit`/`source_file_name` no longer truncated; reload DELETE parameterised and serialised per file). Historical data keeps the old ids until the migration in `pending-work/deferred-fixes-plan.md` (items 1-2); `value_str` truncation is item 3 there. The rest of this note is the original report, kept for context.
 
 **Original status:** open. The truncation is certain (it follows from the code); whether it has caused collisions in practice is
 **not yet shown**. Found 16 December 2026 on the dev database while verifying the `offred-performance-optimisations`

@@ -1,6 +1,6 @@
 # Test suite audit: findings and fix plan
 
-Audit of 21 Dec 2026 at `91c414e`, looking for tests which are tautological, mock the behaviour under test, or sidestep
+Audit of 21 Dec 2026 at `91c414e` (unsquashed branch), looking for tests which are tautological, mock the behaviour under test, or sidestep
 it. Baseline: 653 passed, 580 skipped, 0 failed. Ticked boxes have since been fixed.
 
 **Status (21 Dec 2026): remaining work deferred.** The unticked items will be done on a separate branch at a later time,

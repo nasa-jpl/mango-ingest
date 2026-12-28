@@ -9,7 +9,7 @@ Related documents:
 - `docs/developer-notes.md`: explanations of the refresh split bug (item 1), and fixes made outside this list.
 - `pending-work/deferred-fixes-plan.md`: work deliberately postponed until after deployment (OFFRED historical data
   migration, `value_str` truncation, compression measurement).
-- `pending-work/offred-source-file-id-bug.md`: the OFFRED source file id bug (fixed in code by `59582f8`; historical
+- `pending-work/offred-source-file-id-bug.md`: the OFFRED source file id bug (fixed in code by `1f594dd`; historical
   data deferred).
 
 ## Context
@@ -27,20 +27,20 @@ Related documents:
 
 | # | Item | Fix | Tests |
 | --- | --- | --- | --- |
-| 1 | Refresh windows split at non-bucket edges, so straddling buckets were never materialised (blocking) | `0aad949` (internal boundaries snapped to bucket edges, TimescaleDB origin 2000-01-03; piece count capped at bucket count) | `BucketAlignmentTestCase`, `BucketAlignmentAgainstDatabaseTestCase`, `LargeRefreshTestCase` |
-| 2 | Backoff `power(2, attempts)` overflowed after 38 failures, crash-looping the refresher (blocking) | `0aad949` (exponent capped at 10); loop mode also logs and continues on unexpected errors | `test_list_pending_datasets_with_extreme_attempts` |
-| 3 | Out-of-range timestamp rejection applied to every product; 12 tests failed (blocking) | `0310824` made it opt-in (OFFRED only); later removed altogether as unreachable, because the reader's per-file range check (filename span ±20%) already fails any file holding such rows | the 12 tests |
-| 4 | `complete()` deleted request ids that `claim()` never saw | `0aad949` (exact id lists) | `test_complete_does_not_delete_concurrently_inserted_request`, `test_record_failure_only_marks_claimed_requests` |
-| 5 | Post-reload recompression targeted the wrong chunks, without lock timeouts | `33f5ce5` (changed span, half-open overlap, partial chunks only, lock timeouts, `RECOMPRESS_AFTER_RELOAD` flag; recompressed once per chunk by the refresher rather than per file by ingest; periodic sweep) | `tests/caggrefresh/test_recompression.py` |
-| 6 | Refresh windows assumed the session timezone was UTC | `0aad949` (`timezone=UTC` on all connections) | `test_refresher_populates_every_level_completely_and_drains_queue` (failed on a non-UTC server before the fix) |
-| 7 | Decompression limit disabled on every pooled connection | `0310824` (removed from pool options; ingest uses `SET LOCAL`) | — |
+| 1 | Refresh windows split at non-bucket edges, so straddling buckets were never materialised (blocking) | `183f48c` (internal boundaries snapped to bucket edges, TimescaleDB origin 2000-01-03; piece count capped at bucket count) | `BucketAlignmentTestCase`, `BucketAlignmentAgainstDatabaseTestCase`, `LargeRefreshTestCase` |
+| 2 | Backoff `power(2, attempts)` overflowed after 38 failures, crash-looping the refresher (blocking) | `183f48c` (exponent capped at 10); loop mode also logs and continues on unexpected errors | `test_list_pending_datasets_with_extreme_attempts` |
+| 3 | Out-of-range timestamp rejection applied to every product; 12 tests failed (blocking) | `bd50099` made it opt-in (OFFRED only); later removed altogether as unreachable, because the reader's per-file range check (filename span ±20%) already fails any file holding such rows | the 12 tests |
+| 4 | `complete()` deleted request ids that `claim()` never saw | `183f48c` (exact id lists) | `test_complete_does_not_delete_concurrently_inserted_request`, `test_record_failure_only_marks_claimed_requests` |
+| 5 | Post-reload recompression targeted the wrong chunks, without lock timeouts | `a0d6e91` (changed span, half-open overlap, partial chunks only, lock timeouts, `RECOMPRESS_AFTER_RELOAD` flag; recompressed once per chunk by the refresher rather than per file by ingest; periodic sweep) | `tests/caggrefresh/test_recompression.py` |
+| 6 | Refresh windows assumed the session timezone was UTC | `183f48c` (`timezone=UTC` on all connections) | `test_refresher_populates_every_level_completely_and_drains_queue` (failed on a non-UTC server before the fix) |
+| 7 | Decompression limit disabled on every pooled connection | `bd50099` (removed from pool options; ingest uses `SET LOCAL`) | — |
 | 8 | API contract change: `Mission.asdict()` exposed the new `launch_date` in `/missions` and product `describe()` output | `launch_date` removed with the timestamp filter (item 3); `Mission.asdict()` is unchanged from before the branch | — |
-| 9 | Unescaped LIKE patterns for cagg names | `0aad949` (escaped, separator included; one shared pattern) | `test_cagg_name_like_pattern_escapes_wildcards_and_separator` |
-| 10 | Dead OFFRED cagg prototype and its dispatch | `0aad949` (removed) | — |
-| 11 | Advisory lock leak if unlock fails | `0aad949` (connection discarded) | — |
-| 12 | Misleading "pid is gone" diagnostic | `0aad949` ("status unknown") | — |
-| 13 | Clock assumption of the stale-registration check undocumented | `0aad949` (documented in `caggrefresher/main.py`) | — |
-| 14 | Test gaps | the tests listed above; autocommit-reset test made unconditional (`0aad949`) | — |
+| 9 | Unescaped LIKE patterns for cagg names | `183f48c` (escaped, separator included; one shared pattern) | `test_cagg_name_like_pattern_escapes_wildcards_and_separator` |
+| 10 | Dead OFFRED cagg prototype and its dispatch | `183f48c` (removed) | — |
+| 11 | Advisory lock leak if unlock fails | `183f48c` (connection discarded) | — |
+| 12 | Misleading "pid is gone" diagnostic | `183f48c` ("status unknown") | — |
+| 13 | Clock assumption of the stale-registration check undocumented | `183f48c` (documented in `caggrefresher/main.py`) | — |
+| 14 | Test gaps | the tests listed above; autocommit-reset test made unconditional (`183f48c`) | — |
 
 Fixes beyond these items (refresher backoff on resource errors, per-pass work limits, one-shot error handling, refresh
 request table creation, TimescaleDB 2.31 catalog join, OFFRED source file id, missing `@classmethod`s) are summarised in
