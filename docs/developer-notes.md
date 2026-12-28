@@ -12,13 +12,14 @@ hashes below name those squashed commits. The unsquashed history, with each fix 
 | --- | --- | --- |
 | `f40d99d` | OFFRED columnstore compression and table configuration hooks | `c119790`, `f0e9d51`, `2b01ddb`, `d311e5f` (part) |
 | `0aad949` | Cagg refresher service, with its pre-merge fixes and tests | `0e5cf97`, `aad11e5`, `b2d5a4c`, `5ad04d9`, `d311e5f` (part), `21fc85f`, `5bd9368`, `fe94f8e`, `6b1f5cc` (part), `72a0625`, `a125409`, `bc06475`, `51808a7`, `26a6a63`, `6665a34`, `8382d7f`, `357b9b0` |
-| `0310824` | Load-scoped decompression limit; OFFRED timestamp rejection | `02a9637`, `f923466`, `802b9a0`, `6b1f5cc` (part) |
+| `0310824` | Load-scoped decompression limit; OFFRED timestamp rejection (since reverted) | `02a9637`, `f923466`, `802b9a0`, `6b1f5cc` (part) |
 | `33f5ce5` | Recompression of reloaded chunks, in the refresher | `24dab09`, `77207cb`, `0f7b0aa`, `6201942`, `2d629c0`, `01c75fe` |
 | `59582f8` | OFFRED source file id; no truncated columns | `6995464` |
 | `bd86dc9` | Missing `@classmethod`s | `57456cf` |
 | `4a0db4a` | Per-dataset chunk budget for the recompression sweep | `e45a637` |
 | `c4ef0d3` | AC11A dataset test; dataset test coverage check | `16cd8e5`, `d8e839f` |
 | `43db7f0` | Server-side keepalives; log before the source-file lock | none (made on the squashed branch) |
+| (follows `43db7f0`) | Revert of the OFFRED timestamp rejection and `Mission.launch_date` | none (made on the squashed branch) |
 
 Contents:
 1. [Cagg refresh windows split at non-bucket edges](#1-cagg-refresh-windows-split-at-non-bucket-edges)

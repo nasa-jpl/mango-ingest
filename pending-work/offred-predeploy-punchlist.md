@@ -29,12 +29,12 @@ Related documents:
 | --- | --- | --- | --- |
 | 1 | Refresh windows split at non-bucket edges, so straddling buckets were never materialised (blocking) | `0aad949` (internal boundaries snapped to bucket edges, TimescaleDB origin 2000-01-03; piece count capped at bucket count) | `BucketAlignmentTestCase`, `BucketAlignmentAgainstDatabaseTestCase`, `LargeRefreshTestCase` |
 | 2 | Backoff `power(2, attempts)` overflowed after 38 failures, crash-looping the refresher (blocking) | `0aad949` (exponent capped at 10); loop mode also logs and continues on unexpected errors | `test_list_pending_datasets_with_extreme_attempts` |
-| 3 | Out-of-range timestamp rejection applied to every product; 12 tests failed (blocking) | `0310824` (opt-in `REJECT_OUT_OF_RANGE_TIMESTAMPS`, OFFRED only; `datetime.utcnow()` replaced) | the 12 tests; `OffredTimestampRejectionTestCase` |
+| 3 | Out-of-range timestamp rejection applied to every product; 12 tests failed (blocking) | `0310824` made it opt-in (OFFRED only); later removed altogether as unreachable, because the reader's per-file range check (filename span ±20%) already fails any file holding such rows | the 12 tests |
 | 4 | `complete()` deleted request ids that `claim()` never saw | `0aad949` (exact id lists) | `test_complete_does_not_delete_concurrently_inserted_request`, `test_record_failure_only_marks_claimed_requests` |
 | 5 | Post-reload recompression targeted the wrong chunks, without lock timeouts | `33f5ce5` (changed span, half-open overlap, partial chunks only, lock timeouts, `RECOMPRESS_AFTER_RELOAD` flag; recompressed once per chunk by the refresher rather than per file by ingest; periodic sweep) | `tests/caggrefresh/test_recompression.py` |
 | 6 | Refresh windows assumed the session timezone was UTC | `0aad949` (`timezone=UTC` on all connections) | `test_refresher_populates_every_level_completely_and_drains_queue` (failed on a non-UTC server before the fix) |
 | 7 | Decompression limit disabled on every pooled connection | `0310824` (removed from pool options; ingest uses `SET LOCAL`) | — |
-| 8 | API contract change: `Mission.asdict()` exposed the new `launch_date` in `/missions` and product `describe()` output | `0310824` (excluded from `asdict()`; still available internally) | `tests/missions/test_missions.py` |
+| 8 | API contract change: `Mission.asdict()` exposed the new `launch_date` in `/missions` and product `describe()` output | `launch_date` removed with the timestamp filter (item 3); `Mission.asdict()` is unchanged from before the branch | — |
 | 9 | Unescaped LIKE patterns for cagg names | `0aad949` (escaped, separator included; one shared pattern) | `test_cagg_name_like_pattern_escapes_wildcards_and_separator` |
 | 10 | Dead OFFRED cagg prototype and its dispatch | `0aad949` (removed) | — |
 | 11 | Advisory lock leak if unlock fails | `0aad949` (connection discarded) | — |
@@ -51,7 +51,8 @@ request table creation, TimescaleDB 2.31 catalog join, OFFRED source file id, mi
 ### Questions for production
 
 - **Zero-epoch rows.** Are the pre-launch rows (2000-01-01, `gps_time 0`) in SOE events and pass reports real data?
-  Since `0310824` they are kept (rejection is OFFRED-only), so this only decides whether that is right. Count per table:
+  No product drops rows by timestamp, so they are kept unless the reader's per-file range check fails the file; this
+  only decides whether that is right. Count per table:
   `select count(*) from <table> where "timestamp" < '2018-05-22' or "timestamp" > now() + interval '1 day';`
 - **Timezone and role.** Run `SHOW timezone;` (connections now force UTC anyway), and confirm that the production `.env`
   keeps `TSDB_USER=postgres`. The refresher deletes TimescaleDB catalog rows and takes `LOCK TABLE` on them, which needs

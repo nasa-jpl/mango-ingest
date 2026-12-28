@@ -33,11 +33,6 @@ class DataProduct(ABC):
     TIMESTAMP_COLUMN_NAME = 'timestamp'  # must be considered reserved
     LOCATION_COLUMN_NAME = 'location'  # must be considered reserved, and is treated differently when selecting/formatting
 
-    # Reject rows whose timestamp predates the mission launch or is more than one day in the future.
-    # Only needed for products (like OFFRED) where GPS-epoch decoding errors produce 1980-01-06 timestamps
-    # that corrupt cagg invalidation ranges.  Other products may have legitimate pre-launch rows.
-    REJECT_OUT_OF_RANGE_TIMESTAMPS: bool = False
-
     # Have the cagg refresher recompress chunks left partially compressed by a reload (DELETE + COPY into a compressed
     # hypertable), once per chunk over the windows it refreshes (see db/data/compression.py).
     # Only needed for products that use columnstore compression.

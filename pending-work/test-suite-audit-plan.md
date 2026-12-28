@@ -19,8 +19,8 @@ Evidence is labelled:
 ## Decisions needed
 
 1. **Does `orbit_direction = 'A'` mean northbound?** Blocks item 2. The docstring says so; code and stored data disagree.
-2. **OFFRED out-of-range rows: drop the rows or fail the file?** Affects item 5. Currently the file-range check runs first
-   and fails the whole file, so the row filter is almost unreachable.
+2. ~~**OFFRED out-of-range rows: drop the rows or fail the file?**~~ Settled: fail the file. The row filter was
+   unreachable (the per-file range check runs first and fails the whole file) and has been removed. See item 5.
 
 ## Priority 1: wrong target, or a probable bug locked in
 
@@ -78,16 +78,15 @@ itself (`dataset.py`) carries a warning that it has no unit tests.
 
 **Mutation** for every item here: the behaviour was disabled and the full suite passed.
 
-### 5. OFFRED out-of-range row rejection
+### 5. OFFRED out-of-range timestamps
 
-`OffredTimestampRejectionTestCase` calls `_reject_out_of_range_timestamps()` directly, and other OFFRED ingest tests stub
-`validate_timestamp()` to return `True`. Both removing the call from `ingest_file_to_db()` and removing the upper
-(now + 1 day) bound went unnoticed.
+The OFFRED row filter (`_reject_out_of_range_timestamps()`, with its `OffredTimestampRejectionTestCase`) has been removed
+as unreachable; out-of-range OFFRED timestamps are now handled only by the reader's per-file range check. OFFRED ingest
+tests stub `validate_timestamp()` to return `True`, so that check goes untested for OFFRED.
 
-- [ ] Settle decision 2.
+- [x] Settle decision 2 (fail the file).
 - [ ] Ingest an OFFRED file holding one 1980 row through `ingest_file_to_db()` with the real `validate_timestamp()`, and
-      assert the decided outcome.
-- [ ] Unit-test rows either side of the future bound and of the launch date.
+      assert `TimestampOutliersException`.
 - [ ] Give the OFFRED fixtures parseable times in their names (currently `77777777777`), so the stubs can be removed.
 
 ### 6. OFFRED header check
