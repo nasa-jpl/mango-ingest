@@ -40,7 +40,10 @@ def dataset_parameters(mission_id: str, product_id_suffix: str, version_id: str,
     #     validated_version_id = next(v for v in product.get_available_versions() if v == version_id)
     # except StopIteration:
     #     raise HTTPException(status_code=404, detail=f'No version with id {version_id} found for product {product_id}')
-    version = DatasetVersion(version_id)
+    try:
+        version = DatasetVersion(version_id)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
 
     if instrument_id not in product.instrument_ids:
         raise HTTPException(status_code=400, detail=f'Provided instrument_id "{instrument_id}" not in allowed values ({product.instrument_ids})')
@@ -54,6 +57,13 @@ def instantiate_filters(product: TimeSeriesDataProduct,
         filters = [KeyValueQueryParameter(s) for s in filter_qparam_strs]
     else:
         filters = []
+
+    # Filter keys are used as SQL column identifiers, so only permit names of real (non-lookup) columns of this product
+    filterable_field_names = {field.name for field in product.get_available_fields() if not field.is_lookup_field}
+    unrecognised_keys = sorted({f.key for f in filters if f.key not in filterable_field_names})
+    if unrecognised_keys:
+        raise HTTPException(status_code=400,
+                            detail=f'Unrecognised "filter" field(s) {unrecognised_keys} (expected one of {sorted(filterable_field_names)})')
 
     filter_set = KeyValueFilterSet(filters)
 
@@ -244,11 +254,12 @@ async def get_statistic_for_field(
         parameters = prepare_where_clause_parameters(from_isotimestamp, to_isotimestamp, filters)
         conditions = prepare_where_clause_conditions(dataset.product.TIMESTAMP_COLUMN_NAME, filters)
         where_clause = SQL(' AND ').join(conditions).as_string(cur.connection)
+        quoted_table_name = Identifier(table_name).as_string(cur.connection)
 
         try:
             sql = f"""
                         SELECT {select_clause}
-                        FROM {table_name}
+                        FROM {quoted_table_name}
                         WHERE {where_clause}
                         """
             query_start = datetime.now()
