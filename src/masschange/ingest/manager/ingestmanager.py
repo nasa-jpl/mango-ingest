@@ -9,7 +9,8 @@ from psycopg2 import extras
 from masschange.dataproducts.dataproduct import DataProduct
 from masschange.db.conn import get_db_cursor
 from masschange.db.constants.tablenames import INGEST_MANAGER_TABLE_NAME, INGEST_MANAGER_ACTIVE_PARTITION_TABLE_NAME
-from masschange.db.ingestmanagement.ensure import ensure_ingest_manager_tables_exist
+from masschange.db.ingestmanagement.ensure import ensure_ingest_manager_tables_exist, \
+    ensure_cagg_refresh_request_table_exists
 from masschange.ingest.manager.fileingestrecord import FileIngestRecord
 from masschange.ingest.manager.filestatus import FileStatus
 
@@ -18,6 +19,8 @@ class IngestManager:
 
     def __init__(self):
         ensure_ingest_manager_tables_exist()
+        # executor workers enqueue cagg refresh requests with every ingest
+        ensure_cagg_refresh_request_table_exists()
 
     def register(self, filepath: Path, product: DataProduct) -> FileIngestRecord:
         # TODO: integrate product attribute (currently not included in

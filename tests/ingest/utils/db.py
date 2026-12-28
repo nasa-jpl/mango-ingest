@@ -71,3 +71,4 @@ def _truncate_data_tables(prefix: str):
 def truncate_all_data_tables():
     _truncate_data_tables(prefix='_meta_')
     _truncate_data_tables(prefix='gracefo_')
+    _truncate_data_tables(prefix='_cagg_refresh_')

@@ -8,7 +8,9 @@ from datetime import datetime, timezone, timedelta
 from masschange.dataproducts.implementations.gracefo.offred.offred import GraceFOOffredDataProduct
 from masschange.ingest.executor.datafilereaders.gracefo.offred.offred import GraceFOOffredDataFileReader
 from masschange.db.conn import get_db_cursor
-from masschange.ingest.executor.ingest import ingest_file_to_db
+from masschange.ingest.executor.ingest import ingest_file_to_db, delete_overlapping_data_by_source_fname, \
+    SOURCE_FILE_RELOAD_ADVISORY_LOCK_NAMESPACE
+from masschange.utils.timespan import TimeSpan
 from masschange.dataproducts.datasetversion import DatasetVersion
 from masschange.dataproducts.datasetfactory import DatasetFactory
 
@@ -105,6 +107,26 @@ class DataOverwriteByFileNameIngestTestCase(IngestTestCaseBase):
             self.assertEqual({os.path.splitext(os.path.basename(f))[0] for f in renamed_files}, stored_ids)
         finally:
             shutil.rmtree(temp_dir)
+
+    def test_reload_holds_per_file_lock_until_transaction_end(self):
+        # Two concurrent loads of one file must not interleave (both would delete, then both insert)
+        ingest_file_to_db(self.product, self.data_file1)
+        span = TimeSpan(begin=datetime(2000, 1, 1, tzinfo=timezone.utc), end=datetime(2999, 1, 1, tzinfo=timezone.utc))
+        lock_name = f'{self.dataset.get_table_name()}:{self.product.get_reader().get_source_file_id(self.data_file1)}'
+        try_lock_sql = 'SELECT pg_try_advisory_xact_lock(%s, hashtext(%s))'
+        lock_params = (SOURCE_FILE_RELOAD_ADVISORY_LOCK_NAMESPACE, lock_name)
+
+        with get_db_cursor() as cur:
+            delete_overlapping_data_by_source_fname(self.dataset, os.path.basename(self.data_file1), span, cur=cur)
+            with get_db_cursor() as other_cur:
+                other_cur.execute(try_lock_sql, lock_params)
+                self.assertFalse(other_cur.fetchone()[0], 'a concurrent load of the same file was not blocked')
+                other_cur.execute(try_lock_sql, (SOURCE_FILE_RELOAD_ADVISORY_LOCK_NAMESPACE, lock_name + '_other'))
+                self.assertTrue(other_cur.fetchone()[0], 'a load of a different file was blocked')
+
+        with get_db_cursor() as other_cur:
+            other_cur.execute(try_lock_sql, lock_params)
+            self.assertTrue(other_cur.fetchone()[0], 'the lock outlived the transaction')
 
     def _select_all(self):
         return self.dataset.select(datetime(2000, 1, 1, tzinfo=timezone.utc), datetime(2999, 1, 1, tzinfo=timezone.utc),
