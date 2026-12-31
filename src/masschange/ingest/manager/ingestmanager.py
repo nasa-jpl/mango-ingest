@@ -104,8 +104,17 @@ class IngestManager:
 
     @staticmethod
     def fetch_next_valid_job(exclude_offred: bool = True) -> Union[FileIngestRecord, None]:
+        with get_db_cursor(cursor_factory=psycopg2.extras.RealDictCursor, autocommit=True) as cur:
+            cur.execute(IngestManager.fetch_next_valid_job_sql(exclude_offred))
+            result = cur.fetchone()
+            return None if result is None else FileIngestRecord.from_postgres_dict(result)
+
+    @staticmethod
+    def fetch_next_valid_job_sql(exclude_offred: bool = True) -> str:
+        # SKIP LOCKED: without it, every idle worker selects the same first row and blocks on its lock.  When the holder
+        # commits, the row moves to another partition (status is the partition key), failing every waiter.
         offred_exclusion_condition = "product_id_str!='GRACEFO_OFFRED'"
-        sql = f"""
+        return f"""
             WITH successfully_locked_valid_job_rows AS (
                 SELECT *
                 FROM {INGEST_MANAGER_ACTIVE_PARTITION_TABLE_NAME}
@@ -118,7 +127,7 @@ class IngestManager:
                     )
                     AND {offred_exclusion_condition if exclude_offred else 'TRUE'}
                 LIMIT 1
-                FOR UPDATE
+                FOR UPDATE SKIP LOCKED
             )
         
             UPDATE {INGEST_MANAGER_ACTIVE_PARTITION_TABLE_NAME}
@@ -127,8 +136,3 @@ class IngestManager:
             WHERE {INGEST_MANAGER_ACTIVE_PARTITION_TABLE_NAME}.id = successfully_locked_valid_job_rows.id
             RETURNING *
         """
-
-        with get_db_cursor(cursor_factory=psycopg2.extras.RealDictCursor, autocommit=True) as cur:
-            cur.execute(sql)
-            result = cur.fetchone()
-            return None if result is None else FileIngestRecord.from_postgres_dict(result)

@@ -6,6 +6,7 @@ import time
 from datetime import timedelta
 
 import psycopg2
+import psycopg2.errors
 
 from masschange.ingest.executor import ingest
 from masschange.ingest.executor.errors import EmptyProductException
@@ -25,10 +26,15 @@ class IngestExecutor:
         while True:
             try:
                 available_job: FileIngestRecord = ingest_manager.fetch_next_valid_job(exclude_offred=self.exclude_offred)
+            except psycopg2.errors.TransactionRollbackError as e:
+                # lost a race for a job with another worker - the database is fine, so retry immediately
+                logging.debug(f'Job claim conflicted with another worker, retrying: {e}')
+                continue
             except psycopg2.OperationalError as e:
                 logging.warning(
                     f'Database unavailable, retrying in {self.db_error_sleep_delay.total_seconds():.0f}s: {e}'
                 )
+                time.sleep(self.db_error_sleep_delay.total_seconds())
                 continue
 
             if available_job is None and loop_forever:
